@@ -4,6 +4,7 @@ struct SettingsView: View {
     @Environment(StationStore.self) private var store
     @Environment(ProfitLedgerStore.self) private var ledger
     @Environment(AuditLogStore.self) private var auditStore
+    @Environment(S3BackupStore.self) private var s3Store
     @State private var defaultRateInput: String = ""
     @State private var showClearAlert: Bool = false
     @State private var showScheduleSheet: Bool = false
@@ -19,6 +20,7 @@ struct SettingsView: View {
                         currencySettingsCard
                         profitAccountingCard
                         auditLogCard
+                        s3BackupCard
                         demoModeCard
                         protocolTipsCard
                         aboutCard
@@ -170,7 +172,7 @@ struct SettingsView: View {
     }
 
     private var auditLogCard: some View {
-        let warnErrCount = auditStore.entries.filter { $0.level >= .warning }.count
+        let warnErrCount = auditStore.warningOrErrorCount
 
         return NavigationLink {
             AuditLogView()
@@ -220,6 +222,82 @@ struct SettingsView: View {
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .monospacedDigit()
+                }
+            }
+            .padding(18)
+        }
+        .buttonStyle(.plain)
+        .liquidGlassCard(cornerRadius: 24, interactive: true)
+    }
+
+    private var s3BackupCard: some View {
+        let bucketName = s3Store.config.bucket.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        return NavigationLink {
+            S3BackupView()
+        } label: {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Label("S3 云端备份与恢复", systemImage: "externaldrive.badge.icloud")
+                        .font(.headline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                    Spacer()
+                    if s3Store.isReady {
+                        Text("已就绪")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(Color(hex: "#10B981"))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(Color(hex: "#10B981").opacity(0.16), in: Capsule())
+                    } else if s3Store.config.isConfigured {
+                        Text("缺少密钥")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(Color(hex: "#F59E0B"))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(Color(hex: "#F59E0B").opacity(0.16), in: Capsule())
+                    }
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                }
+
+                Text("支持 AWS S3、Cloudflare R2、阿里云 OSS、MinIO 等兼容存储，可选 AES-GCM 端到端加密备份与跨设备恢复。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.leading)
+
+                HStack(spacing: 8) {
+                    if s3Store.isReady || s3Store.config.isConfigured {
+                        Text("Bucket: \(bucketName)")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(Color(hex: "#38BDF8"))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Color.primary.opacity(0.06), in: Capsule())
+                            .lineLimit(1)
+
+                        Spacer()
+
+                        if let lastBackupAt = s3Store.config.lastBackupAt {
+                            Text("上次备份 \(lastBackupAt.formatted(date: .numeric, time: .shortened))")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .monospacedDigit()
+                        } else {
+                            Text("尚未备份")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    } else {
+                        Text("未配置 · 支持 S3 / R2 / OSS / MinIO")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Color.primary.opacity(0.06), in: Capsule())
+                        Spacer()
+                    }
                 }
             }
             .padding(18)
