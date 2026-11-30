@@ -180,7 +180,8 @@ struct WebLoginSheet: View {
         let hasUsefulCredential: Bool
         switch provider {
         case .sub2api:
-            hasUsefulCredential = !(capture.accessToken ?? "").isEmpty || !(capture.cookieHeader ?? "").isEmpty
+            // Sub2APIClient authenticates with Authorization: Bearer <token>; cookies alone cannot authenticate.
+            hasUsefulCredential = !(capture.accessToken ?? "").isEmpty
         case .newAPI:
             hasUsefulCredential = !(capture.cookieHeader ?? "").isEmpty || !(capture.accessToken ?? "").isEmpty
         case .remail:
@@ -188,7 +189,11 @@ struct WebLoginSheet: View {
         }
 
         guard hasUsefulCredential else {
-            errorHint = "尚未检测到有效登录凭据，请先完成人机验证并登录进入控制台后再试。"
+            if provider == .sub2api && !(capture.cookieHeader ?? "").isEmpty {
+                errorHint = "尚未检测到 Sub2API 访问令牌（仅检测到 Cookie），请完成登录进入控制台后再试，或手动复制 JWT Token。"
+            } else {
+                errorHint = "尚未检测到有效登录凭据，请先完成人机验证并登录进入控制台后再试。"
+            }
             return
         }
 
@@ -237,14 +242,14 @@ final class WebLoginController {
             ? nil
             : cookieMap.map { "\($0.key)=\($0.value)" }.sorted().joined(separator: "; ")
 
-        // 2. Read localStorage tokens & user info (Sub2API stores `auth_token` / `refresh_token`, NewAPI stores `user`)
+        // 2. Read localStorage/sessionStorage tokens & user info (Sub2API stores `auth_token` / `refresh_token`, NewAPI stores `user`)
         let js = """
         (function() {
           try {
             var out = {};
             var keys = ['auth_token', 'access_token', 'refresh_token', 'token', 'auth_user', 'user'];
             for (var i = 0; i < keys.length; i++) {
-              var v = window.localStorage.getItem(keys[i]);
+              var v = window.localStorage.getItem(keys[i]) || window.sessionStorage.getItem(keys[i]);
               if (v) out[keys[i]] = v;
             }
             return JSON.stringify(out);

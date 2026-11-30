@@ -4,11 +4,9 @@ struct OverviewView: View {
     @Environment(StationStore.self) private var store
     @State private var showAddStation = false
 
-    private var metrics: OverviewMetrics {
-        store.overviewMetrics
-    }
-
     var body: some View {
+        let hasStations = !store.effectiveStations.isEmpty
+
         NavigationStack {
             ZStack {
                 LiquidAmbientBackground(accent: Color(hex: "#38BDF8"))
@@ -33,7 +31,7 @@ struct OverviewView: View {
                             }
                         )
 
-                        if store.isRefreshingAll && !store.effectiveStations.isEmpty {
+                        if store.isRefreshingAll && hasStations {
                             HStack(spacing: 8) {
                                 ProgressView().controlSize(.mini)
                                 Text("正在同步 \(store.selectedRange.preset.title) 数据...")
@@ -46,10 +44,11 @@ struct OverviewView: View {
                             .transition(.opacity.combined(with: .scale(scale: 0.95)))
                         }
 
-                        if store.effectiveStations.isEmpty {
+                        if !hasStations {
                             emptyStateCard
                         } else {
-                            heroSummaryCard
+                            let metrics = store.overviewMetrics
+                            heroSummaryCard(metrics: metrics)
                             SpendTrendChartCard(
                                 title: store.selectedRange.isSingleDay ? "今日分时消耗趋势" : "多站点每日消耗趋势",
                                 points: metrics.combinedSeries,
@@ -66,7 +65,7 @@ struct OverviewView: View {
                                 )
                             }
 
-                            perStationSection
+                            perStationSection(metrics: metrics)
 
                             if !metrics.topModels.isEmpty {
                                 ModelBreakdownListCard(
@@ -246,7 +245,7 @@ struct OverviewView: View {
         .padding(.top, 12)
     }
 
-    private var heroSummaryCard: some View {
+    private func heroSummaryCard(metrics: OverviewMetrics) -> some View {
         VStack(alignment: .leading, spacing: 18) {
             HStack(alignment: .top) {
                 VStack(alignment: .leading, spacing: 6) {
@@ -362,7 +361,7 @@ struct OverviewView: View {
         .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 
-    private var perStationSection: some View {
+    private func perStationSection(metrics: OverviewMetrics) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             GlassSectionHeader(
                 title: "各中转站消耗情况",

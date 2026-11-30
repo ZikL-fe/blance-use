@@ -49,23 +49,73 @@ struct StationEditorSheet: View {
         !isHTTPURL || (isLocalHTTPURL && allowInsecureHTTP)
     }
 
+    private var validExchangeRate: Double? {
+        let normalized = exchangeRateText
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: ",", with: ".")
+        guard let value = Double(normalized), value.isFinite, value > 0 else {
+            return nil
+        }
+        return value
+    }
+
+    private var isExchangeRateValid: Bool {
+        validExchangeRate != nil
+    }
+
+    private var validQuotaPerUnit: Double? {
+        let normalized = quotaPerUnitText
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: ",", with: ".")
+        guard let value = Double(normalized), value.isFinite, value >= 1 else {
+            return nil
+        }
+        return value
+    }
+
+    private var isQuotaPerUnitValid: Bool {
+        provider != .newAPI || validQuotaPerUnit != nil
+    }
+
     private var parsedRate: Double {
-        max(0.000001, Double(exchangeRateText.replacingOccurrences(of: ",", with: ".")) ?? store.defaultExchangeRate)
+        validExchangeRate ?? store.defaultExchangeRate
     }
 
     private var parsedQuotaPerUnit: Double {
-        max(1, Double(quotaPerUnitText) ?? 500_000)
+        validQuotaPerUnit ?? 500_000
     }
 
     private var canSave: Bool {
         let trimmedURL = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedURL.isEmpty, isTransportAllowed else { return false }
+        guard isExchangeRateValid, isQuotaPerUnitValid else { return false }
         switch authMethod {
         case .password:
             return !accountIdentifier.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !password.isEmpty
         case .accessToken:
             return !accessToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }
+    }
+
+    private func invalidateVerifiedCredentials() {
+        verifiedCredentials = nil
+        testStatusMessage = nil
+        testSucceeded = false
+    }
+
+    private func userEditedBinding<Value: Equatable>(
+        _ target: Binding<Value>,
+        onEdit: ((Value) -> Void)? = nil
+    ) -> Binding<Value> {
+        Binding(
+            get: { target.wrappedValue },
+            set: { newValue in
+                guard target.wrappedValue != newValue else { return }
+                target.wrappedValue = newValue
+                invalidateVerifiedCredentials()
+                onEdit?(newValue)
+            }
+        )
     }
 
     var body: some View {
@@ -129,6 +179,7 @@ struct StationEditorSheet: View {
                         Button {
                             withAnimation(.spring(response: 0.32, dampingFraction: 0.85)) {
                                 let previous = provider
+                                guard previous != item else { return }
                                 provider = item
                                 if !item.supportsPasswordLogin {
                                     authMethod = .accessToken
@@ -155,7 +206,7 @@ struct StationEditorSheet: View {
                                         }
                                     }
                                 }
-                                testStatusMessage = nil
+                                invalidateVerifiedCredentials()
                             }
                         } label: {
                             VStack(alignment: .leading, spacing: 6) {
@@ -266,18 +317,17 @@ struct StationEditorSheet: View {
                 Text("服务器地址")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                TextField("https://api.example.com", text: $baseURL)
+                TextField("https://api.example.com", text: userEditedBinding($baseURL) { newValue in
+                    if RelayStation.normalizeBaseURL(newValue) != lastConfirmedBaseURL {
+                        allowInsecureHTTP = false
+                    }
+                })
                     .keyboardType(.URL)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .textFieldStyle(.plain)
                     .padding(12)
                     .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    .onChange(of: baseURL) { _, newValue in
-                        if RelayStation.normalizeBaseURL(newValue) != lastConfirmedBaseURL {
-                            allowInsecureHTTP = false
-                        }
-                    }
 
                 if isHTTPURL {
                     insecureHTTPWarningBanner
@@ -354,6 +404,7 @@ struct StationEditorSheet: View {
             Button {
                 baseURL = RelayStation.upgradeHTTPToHTTPS(baseURL)
                 allowInsecureHTTP = false
+                invalidateVerifiedCredentials()
             } label: {
                 Label("一键切换为 HTTPS", systemImage: "lock.shield.fill")
                     .font(.caption.weight(.semibold))
@@ -415,7 +466,7 @@ struct StationEditorSheet: View {
             .opacity(baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !isTransportAllowed ? 0.5 : 1.0)
 
             if provider.supportsPasswordLogin {
-                Picker("认证方式", selection: $authMethod) {
+                Picker("认证方式", selection: userEditedBinding($authMethod)) {
                     ForEach(AuthMethod.allCases) { method in
                         Text(method.displayName).tag(method)
                     }
@@ -438,7 +489,7 @@ struct StationEditorSheet: View {
                     Text(provider.accountPlaceholder)
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    TextField(provider == .sub2api ? "name@example.com" : "username", text: $accountIdentifier)
+                    TextField(provider == .sub2api ? "name@example.com" : "username", text: userEditedBinding($accountIdentifier))
                         .keyboardType(provider == .sub2api ? .emailAddress : .default)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
@@ -453,9 +504,9 @@ struct StationEditorSheet: View {
                         .foregroundStyle(.secondary)
                     Group {
                         if showSecretText {
-                            TextField("输入登录密码", text: $password)
+                            TextField("输入登录密码", text: userEditedBinding($password))
                         } else {
-                            SecureField("输入登录密码", text: $password)
+                            SecureField("输入登录密码", text: userEditedBinding($password))
                         }
                     }
                     .textInputAutocapitalization(.never)
@@ -475,9 +526,9 @@ struct StationEditorSheet: View {
                         .foregroundStyle(.secondary)
                     Group {
                         if showSecretText {
-                            TextField("粘贴访问令牌", text: $accessToken)
+                            TextField("粘贴访问令牌", text: userEditedBinding($accessToken))
                         } else {
-                            SecureField("粘贴访问令牌", text: $accessToken)
+                            SecureField("粘贴访问令牌", text: userEditedBinding($accessToken))
                         }
                     }
                     .textInputAutocapitalization(.never)
@@ -546,6 +597,12 @@ struct StationEditorSheet: View {
                     .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
 
+            if !isExchangeRateValid {
+                Label("请输入大于 0 的有效汇率（例如 7.2 或 1.5）", systemImage: "exclamationmark.circle.fill")
+                    .font(.caption2)
+                    .foregroundStyle(.red)
+            }
+
             // Quick exchange rate preset pills
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
@@ -561,16 +618,22 @@ struct StationEditorSheet: View {
 
             // Live calculation preview
             HStack {
-                Image(systemName: "equal.circle.fill")
-                    .foregroundStyle(Color(hex: accentHex))
-                Text("实时换算预览：\(provider.formatRawAmount(previewSampleAmount)) ≈ \(ValueFormatter.currency(previewSampleAmount * parsedRate, currency: store.displayCurrency))")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(Color(hex: accentHex))
-                    .monospacedDigit()
+                Image(systemName: validExchangeRate != nil ? "equal.circle.fill" : "exclamationmark.triangle.fill")
+                    .foregroundStyle(validExchangeRate != nil ? Color(hex: accentHex) : .orange)
+                if let rate = validExchangeRate {
+                    Text("实时换算预览：\(provider.formatRawAmount(previewSampleAmount)) ≈ \(ValueFormatter.currency(previewSampleAmount * rate, currency: store.displayCurrency))")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Color(hex: accentHex))
+                        .monospacedDigit()
+                } else {
+                    Text("请输入有效的正数汇率以预览换算结果")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.orange)
+                }
                 Spacer()
             }
             .padding(10)
-            .background(Color(hex: accentHex).opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .background((validExchangeRate != nil ? Color(hex: accentHex) : Color.orange).opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
 
             if provider == .newAPI {
                 DisclosureGroup("高级：NewAPI 额度换算基数 (quota_per_unit)", isExpanded: $showAdvanced) {
@@ -587,6 +650,12 @@ struct StationEditorSheet: View {
                 }
                 .font(.caption.weight(.medium))
                 .foregroundStyle(.secondary)
+
+                if !isQuotaPerUnitValid {
+                    Label("额度换算基数须 ≥ 1（默认 500000）", systemImage: "exclamationmark.circle.fill")
+                        .font(.caption2)
+                        .foregroundStyle(.red)
+                }
             }
         }
         .padding(16)
@@ -703,14 +772,17 @@ struct StationEditorSheet: View {
 
     private func applyWebLoginCapture(_ captured: WebLoginCaptureResult) {
         authMethod = .accessToken
-        var creds = verifiedCredentials ?? StationSecretCredentials()
+        var creds = StationSecretCredentials()
 
         switch provider {
         case .sub2api:
-            if let token = captured.accessToken, !token.isEmpty {
-                accessToken = token
-                creds.accessToken = token
+            guard let token = captured.accessToken?.trimmingCharacters(in: .whitespacesAndNewlines), !token.isEmpty else {
+                testSucceeded = false
+                testStatusMessage = "未检测到 Sub2API JWT 访问令牌，请重新在网页登录进入控制台后再提取。"
+                return
             }
+            accessToken = token
+            creds.accessToken = token
             if let refresh = captured.refreshToken, !refresh.isEmpty {
                 creds.refreshToken = refresh
             }
@@ -726,6 +798,9 @@ struct StationEditorSheet: View {
             } else if let token = captured.accessToken, !token.isEmpty {
                 accessToken = token
                 creds.accessToken = token
+            }
+            if let refresh = captured.refreshToken, !refresh.isEmpty {
+                creds.refreshToken = refresh
             }
         case .remail:
             if let cookie = captured.cookieHeader, !cookie.isEmpty {

@@ -104,8 +104,11 @@ struct CustomDateRangeSheet: View {
         self._selection = selection
         self.onApply = onApply
         let interval = selection.wrappedValue.resolvedInterval
-        self._startDate = State(initialValue: interval.start)
-        self._endDate = State(initialValue: interval.end)
+        let now = Date()
+        let clampedEnd = min(interval.end, now)
+        let clampedStart = min(interval.start, clampedEnd)
+        self._startDate = State(initialValue: clampedStart)
+        self._endDate = State(initialValue: clampedEnd)
     }
 
     private var daySpan: Int {

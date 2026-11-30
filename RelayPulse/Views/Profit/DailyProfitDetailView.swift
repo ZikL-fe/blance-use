@@ -8,7 +8,9 @@ struct DailyProfitDetailView: View {
     let record: DailyProfitRecord
 
     @State private var noteText: String = ""
+    @State private var noteSaveTask: Task<Void, Never>? = nil
     @State private var showDeleteConfirm: Bool = false
+    @FocusState private var isNoteFocused: Bool
 
     private var liveRecord: DailyProfitRecord {
         ledger.effectiveRecords(isDemoMode: store.isDemoMode)
@@ -16,7 +18,8 @@ struct DailyProfitDetailView: View {
     }
 
     var body: some View {
-        let isPositive = liveRecord.netProfit >= 0
+        let current = liveRecord
+        let isPositive = current.netProfit >= 0
         let accent = isPositive ? Color(hex: "#10B981") : Color(hex: "#F43F5E")
 
         ZStack {
@@ -24,26 +27,27 @@ struct DailyProfitDetailView: View {
 
             ScrollView {
                 VStack(spacing: 16) {
-                    summaryCard(accent: accent)
-                    salesSectionCard
-                    channelCostsCard
-                    fixedCostsCard
-                    auditNoteCard
+                    summaryCard(record: current, accent: accent)
+                    salesSectionCard(record: current)
+                    channelCostsCard(record: current)
+                    fixedCostsCard(record: current)
+                    auditNoteCard(record: current)
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 8)
                 .padding(.bottom, 32)
             }
         }
-        .navigationTitle("\(liveRecord.dateKey) 盈亏详情")
+        .navigationTitle("\(current.dateKey) 盈亏详情")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 HStack(spacing: 10) {
                     if !store.isDemoMode {
                         Button {
+                            flushPendingNote(dateKey: current.dateKey, savedNote: current.note)
                             Task {
-                                _ = await ledger.settleDate(liveRecord.date, trigger: .manual, using: store)
+                                _ = await ledger.settleDate(current.date, trigger: .manual, using: store)
                             }
                         } label: {
                             if ledger.isSettling {
@@ -64,32 +68,37 @@ struct DailyProfitDetailView: View {
             }
         }
         .onAppear {
-            noteText = liveRecord.note
+            noteText = current.note
+        }
+        .onDisappear {
+            flushPendingNote(dateKey: current.dateKey, savedNote: current.note)
         }
         .alert("删除当日账单记录？", isPresented: $showDeleteConfirm) {
             Button("取消", role: .cancel) {}
             Button("确认删除", role: .destructive) {
-                ledger.deleteRecord(liveRecord)
+                noteSaveTask?.cancel()
+                noteSaveTask = nil
+                ledger.deleteRecord(current)
                 dismiss()
             }
         } message: {
-            Text("删除 \(liveRecord.dateKey) 的利润记录后，可随时通过历史补录重新拉取计算。")
+            Text("删除 \(current.dateKey) 的利润记录后，可随时通过历史补录重新拉取计算。")
         }
     }
 
     // MARK: - Cards
 
-    private func summaryCard(accent: Color) -> some View {
-        let sign = liveRecord.netProfit > 0 ? "+" : ""
+    private func summaryCard(record: DailyProfitRecord, accent: Color) -> some View {
+        let sign = record.netProfit > 0 ? "+" : ""
         return VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Label(liveRecord.triggerSource.badgeTitle, systemImage: liveRecord.triggerSource.iconName)
+                Label(record.triggerSource.badgeTitle, systemImage: record.triggerSource.iconName)
                     .font(.caption.weight(.semibold))
                     .padding(.horizontal, 9)
                     .padding(.vertical, 4)
                     .liquidGlassPill(interactive: false)
                 Spacer()
-                Text("结算于 \(DateFormatters.shortTime.string(from: liveRecord.settledAt))")
+                Text("结算于 \(DateFormatters.shortTime.string(from: record.settledAt))")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .monospacedDigit()
@@ -100,11 +109,11 @@ struct DailyProfitDetailView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 HStack(alignment: .firstTextBaseline, spacing: 10) {
-                    Text("\(sign)\(ValueFormatter.currency(liveRecord.netProfit, currency: liveRecord.currency))")
+                    Text("\(sign)\(ValueFormatter.currency(record.netProfit, currency: record.currency))")
                         .font(.system(size: 36, weight: .bold, design: .rounded))
                         .foregroundStyle(accent)
                         .monospacedDigit()
-                    Text("毛利率 \(ValueFormatter.percent(liveRecord.profitMargin))")
+                    Text("毛利率 \(ValueFormatter.percent(record.profitMargin))")
                         .font(.caption.weight(.bold))
                         .foregroundStyle(accent)
                         .padding(.horizontal, 8)
@@ -118,9 +127,9 @@ struct DailyProfitDetailView: View {
 
             // Waterfall Formula Summary
             VStack(spacing: 8) {
-                waterfallRow("主站点销售额", ValueFormatter.currency(liveRecord.revenue, currency: liveRecord.currency), color: Color(hex: "#EC4899"))
-                waterfallRow("− 上游渠道成本", "-\(ValueFormatter.currency(liveRecord.totalChannelCost, currency: liveRecord.currency))", color: Color(hex: "#38BDF8"))
-                waterfallRow("− 每日固定成本", "-\(ValueFormatter.currency(liveRecord.fixedCost, currency: liveRecord.currency))", color: Color(hex: "#F59E0B"))
+                waterfallRow("主站点销售额", ValueFormatter.currency(record.revenue, currency: record.currency), color: Color(hex: "#EC4899"))
+                waterfallRow("− 上游渠道成本", "-\(ValueFormatter.currency(record.totalChannelCost, currency: record.currency))", color: Color(hex: "#38BDF8"))
+                waterfallRow("− 每日固定成本", "-\(ValueFormatter.currency(record.fixedCost, currency: record.currency))", color: Color(hex: "#F59E0B"))
             }
         }
         .padding(18)
@@ -140,20 +149,20 @@ struct DailyProfitDetailView: View {
         }
     }
 
-    private var salesSectionCard: some View {
+    private func salesSectionCard(record: DailyProfitRecord) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Label("主站点销售额明细", systemImage: "crown.fill")
                     .font(.headline.weight(.semibold))
                     .foregroundStyle(.primary)
                 Spacer()
-                Text(ValueFormatter.currency(liveRecord.revenue, currency: liveRecord.currency))
+                Text(ValueFormatter.currency(record.revenue, currency: record.currency))
                     .font(.headline.weight(.bold))
                     .foregroundStyle(Color(hex: "#EC4899"))
                     .monospacedDigit()
             }
 
-            if let sales = liveRecord.sales {
+            if let sales = record.sales {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 6) {
                         Text(sales.stationName)
@@ -198,32 +207,32 @@ struct DailyProfitDetailView: View {
         .liquidGlassCard(cornerRadius: 24)
     }
 
-    private var channelCostsCard: some View {
+    private func channelCostsCard(record: DailyProfitRecord) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Label("各上游渠道成本明细", systemImage: "server.rack")
                     .font(.headline.weight(.semibold))
                 Spacer()
-                Text(ValueFormatter.currency(liveRecord.totalChannelCost, currency: liveRecord.currency))
+                Text(ValueFormatter.currency(record.totalChannelCost, currency: record.currency))
                     .font(.headline.weight(.bold))
                     .foregroundStyle(Color(hex: "#38BDF8"))
                     .monospacedDigit()
             }
 
-            if liveRecord.channelCosts.isEmpty {
+            if record.channelCosts.isEmpty {
                 Text("当日无上游渠道成本记录")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else {
-                ForEach(liveRecord.channelCosts) { ch in
-                    let share = liveRecord.totalChannelCost > 0 ? ch.convertedCost / liveRecord.totalChannelCost : 0
+                ForEach(record.channelCosts) { ch in
+                    let share = record.totalChannelCost > 0 ? ch.convertedCost / record.totalChannelCost : 0
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
                             Text(ch.stationName)
                                 .font(.subheadline.weight(.semibold))
                             ProviderBadge(provider: ch.provider)
                             Spacer()
-                            Text(ValueFormatter.currency(ch.convertedCost, currency: liveRecord.currency))
+                            Text(ValueFormatter.currency(ch.convertedCost, currency: record.currency))
                                 .font(.subheadline.weight(.bold))
                                 .monospacedDigit()
                         }
@@ -256,24 +265,24 @@ struct DailyProfitDetailView: View {
         .liquidGlassCard(cornerRadius: 24)
     }
 
-    private var fixedCostsCard: some View {
+    private func fixedCostsCard(record: DailyProfitRecord) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Label("当日固定成本明细", systemImage: "building.2.fill")
                     .font(.headline.weight(.semibold))
                 Spacer()
-                Text(ValueFormatter.currency(liveRecord.fixedCost, currency: liveRecord.currency))
+                Text(ValueFormatter.currency(record.fixedCost, currency: record.currency))
                     .font(.headline.weight(.bold))
                     .foregroundStyle(Color(hex: "#F59E0B"))
                     .monospacedDigit()
             }
 
-            if liveRecord.fixedCostItems.isEmpty {
+            if record.fixedCostItems.isEmpty {
                 Text("当日固定成本为 0")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else {
-                ForEach(liveRecord.fixedCostItems) { item in
+                ForEach(record.fixedCostItems) { item in
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(item.name)
@@ -285,12 +294,12 @@ struct DailyProfitDetailView: View {
                             }
                         }
                         Spacer()
-                        Text(ValueFormatter.currency(item.dailyAmount, currency: liveRecord.currency))
+                        Text(ValueFormatter.currency(item.dailyAmount, currency: record.currency))
                             .font(.subheadline.weight(.semibold))
                             .monospacedDigit()
                     }
                     .padding(.vertical, 4)
-                    if item.id != liveRecord.fixedCostItems.last?.id {
+                    if item.id != record.fixedCostItems.last?.id {
                         Divider().opacity(0.22)
                     }
                 }
@@ -300,23 +309,44 @@ struct DailyProfitDetailView: View {
         .liquidGlassCard(cornerRadius: 24)
     }
 
-    private var auditNoteCard: some View {
+    private func auditNoteCard(record: DailyProfitRecord) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             Label("审查备注", systemImage: "note.text")
                 .font(.headline.weight(.semibold))
 
             TextField("例如：今日大客户集中调用 / 上游临时调价说明...", text: $noteText, axis: .vertical)
                 .lineLimit(2...5)
+                .focused($isNoteFocused)
                 .padding(12)
                 .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                 .disabled(store.isDemoMode)
                 .onChange(of: noteText) { _, newValue in
-                    if !store.isDemoMode {
-                        ledger.updateNote(for: liveRecord.dateKey, note: newValue)
+                    guard !store.isDemoMode, newValue != record.note else { return }
+                    noteSaveTask?.cancel()
+                    let dateKey = record.dateKey
+                    noteSaveTask = Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(350))
+                        guard !Task.isCancelled else { return }
+                        ledger.updateNote(for: dateKey, note: newValue)
                     }
+                }
+                .onChange(of: isNoteFocused) { _, focused in
+                    if !focused {
+                        flushPendingNote(dateKey: record.dateKey, savedNote: record.note)
+                    }
+                }
+                .onSubmit {
+                    flushPendingNote(dateKey: record.dateKey, savedNote: record.note)
                 }
         }
         .padding(18)
         .liquidGlassCard(cornerRadius: 24)
+    }
+
+    private func flushPendingNote(dateKey: String, savedNote: String) {
+        noteSaveTask?.cancel()
+        noteSaveTask = nil
+        guard !store.isDemoMode, noteText != savedNote else { return }
+        ledger.updateNote(for: dateKey, note: noteText)
     }
 }

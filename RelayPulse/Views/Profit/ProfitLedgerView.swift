@@ -1,5 +1,6 @@
 import Charts
 import SwiftUI
+import UniformTypeIdentifiers
 
 private enum ProfitSummaryWindow: String, CaseIterable, Identifiable {
     case today = "今日"
@@ -27,9 +28,6 @@ struct ProfitLedgerView: View {
     @State private var customFilterEnd: Date = Date()
     @State private var showCustomFilterSheet: Bool = false
 
-    @State private var chartMode: ProfitChartMode = .netProfit
-    @State private var selectedChartDateKey: String? = nil
-
     @State private var showFixedCostSheet = false
     @State private var showScheduleSheet = false
     @State private var showBackfillSheet = false
@@ -39,33 +37,72 @@ struct ProfitLedgerView: View {
     @State private var backfillEndDate: Date = Date()
     @State private var backfillOverwriteExisting: Bool = true
 
-    private var allRecords: [DailyProfitRecord] {
-        ledger.effectiveRecords(isDemoMode: store.isDemoMode)
+    private struct ProfitLedgerSummary {
+        let allRecords: [DailyProfitRecord]
+        let filteredRecords: [DailyProfitRecord]
+        let chartRecords: [DailyProfitRecord]
+        let totalRevenue: Double
+        let totalChannelCost: Double
+        let totalFixedCost: Double
+        let totalCost: Double
+        let totalNetProfit: Double
+        let overallMargin: Double
     }
 
-    private var filteredRecords: [DailyProfitRecord] {
+    private func makeSummary() -> ProfitLedgerSummary {
+        let allRecords = ledger.effectiveRecords(isDemoMode: store.isDemoMode)
         let cal = Calendar.current
         let today = cal.startOfDay(for: Date())
+        let filtered: [DailyProfitRecord]
+
         switch summaryWindow {
         case .today:
             let todayKey = DateFormatters.apiDay.string(from: today)
-            return allRecords.filter { $0.dateKey == todayKey }
+            filtered = allRecords.filter { $0.dateKey == todayKey }
         case .days7:
             let cutoff = cal.date(byAdding: .day, value: -6, to: today) ?? today
-            return allRecords.filter { $0.date >= cutoff }
+            filtered = allRecords.filter { $0.date >= cutoff }
         case .days30:
             let cutoff = cal.date(byAdding: .day, value: -29, to: today) ?? today
-            return allRecords.filter { $0.date >= cutoff }
+            filtered = allRecords.filter { $0.date >= cutoff }
         case .custom:
             let s = cal.startOfDay(for: min(customFilterStart, customFilterEnd))
             let e = cal.startOfDay(for: max(customFilterStart, customFilterEnd))
-            return allRecords.filter { rec in
+            filtered = allRecords.filter { rec in
                 let d = cal.startOfDay(for: rec.date)
                 return d >= s && d <= e
             }
         case .all:
-            return allRecords
+            filtered = allRecords
         }
+
+        var revenueSum: Double = 0
+        var channelSum: Double = 0
+        var fixedSum: Double = 0
+        var costSum: Double = 0
+        var netSum: Double = 0
+        for rec in filtered {
+            revenueSum += rec.revenue
+            channelSum += rec.totalChannelCost
+            fixedSum += rec.fixedCost
+            costSum += rec.totalCost
+            netSum += rec.netProfit
+        }
+        let margin = revenueSum > 0 ? netSum / revenueSum : 0
+        let chartBase = summaryWindow == .today ? Array(allRecords.prefix(7)) : filtered
+        let chart = chartBase.sorted { $0.dateKey < $1.dateKey }
+
+        return ProfitLedgerSummary(
+            allRecords: allRecords,
+            filteredRecords: filtered,
+            chartRecords: chart,
+            totalRevenue: revenueSum,
+            totalChannelCost: channelSum,
+            totalFixedCost: fixedSum,
+            totalCost: costSum,
+            totalNetProfit: netSum,
+            overallMargin: margin
+        )
     }
 
     private var activeWindowSubtitle: String? {
@@ -77,37 +114,25 @@ struct ProfitLedgerView: View {
         return "\(DateFormatters.monthDay.string(from: s)) - \(DateFormatters.monthDay.string(from: e)) · 共 \(days) 天"
     }
 
-    private var chartRecords: [DailyProfitRecord] {
-        let base = summaryWindow == .today ? Array(allRecords.prefix(7)) : filteredRecords
-        return base.sorted { $0.dateKey < $1.dateKey }
-    }
-
-    private var totalRevenue: Double { filteredRecords.reduce(0) { $0 + $1.revenue } }
-    private var totalChannelCost: Double { filteredRecords.reduce(0) { $0 + $1.totalChannelCost } }
-    private var totalFixedCost: Double { filteredRecords.reduce(0) { $0 + $1.fixedCost } }
-    private var totalCost: Double { filteredRecords.reduce(0) { $0 + $1.totalCost } }
-    private var totalNetProfit: Double { filteredRecords.reduce(0) { $0 + $1.netProfit } }
-    private var overallMargin: Double { totalRevenue > 0 ? totalNetProfit / totalRevenue : 0 }
-
-    private var activeChartRecord: DailyProfitRecord? {
-        guard let key = selectedChartDateKey else { return nil }
-        return chartRecords.first(where: { $0.dateKey == key })
-    }
-
     var body: some View {
+        let summary = makeSummary()
+
         NavigationStack {
             ZStack {
-                LiquidAmbientBackground(accent: totalNetProfit >= 0 ? Color(hex: "#10B981") : Color(hex: "#F43F5E"))
+                LiquidAmbientBackground(accent: summary.totalNetProfit >= 0 ? Color(hex: "#10B981") : Color(hex: "#F43F5E"))
 
                 ScrollView {
                     LazyVStack(spacing: 16) {
                         windowSelectorBar
-                        profitHeroCard
+                        profitHeroCard(summary: summary)
                         configStatusRow
-                        if !chartRecords.isEmpty {
-                            profitTrendChartCard
+                        if !summary.chartRecords.isEmpty {
+                            ProfitTrendChartCard(
+                                chartRecords: summary.chartRecords,
+                                currency: store.displayCurrency
+                            )
                         }
-                        ledgerHistorySection
+                        ledgerHistorySection(summary: summary)
                     }
                     .padding(.horizontal, 16)
                     .padding(.top, 8)
@@ -127,12 +152,12 @@ struct ProfitLedgerView: View {
                         .accessibilityLabel("补录历史日期")
 
                         ShareLink(
-                            item: ledger.exportCSV(isDemoMode: store.isDemoMode),
+                            item: ProfitLedgerCSVDocument(records: summary.allRecords),
                             preview: SharePreview("RelayPulse 每日利润账本.csv")
                         ) {
                             Image(systemName: "square.and.arrow.up")
                         }
-                        .disabled(allRecords.isEmpty)
+                        .disabled(summary.allRecords.isEmpty)
                     }
                 }
             }
@@ -179,7 +204,6 @@ struct ProfitLedgerView: View {
                             } else {
                                 withAnimation(.spring(response: 0.34, dampingFraction: 0.84)) {
                                     summaryWindow = item
-                                    selectedChartDateKey = nil
                                 }
                             }
                         } label: {
@@ -231,10 +255,10 @@ struct ProfitLedgerView: View {
 
     // MARK: - Hero Card
 
-    private var profitHeroCard: some View {
-        let isPositive = totalNetProfit >= 0
+    private func profitHeroCard(summary: ProfitLedgerSummary) -> some View {
+        let isPositive = summary.totalNetProfit >= 0
         let profitColor = isPositive ? Color(hex: "#10B981") : Color(hex: "#F43F5E")
-        let sign = totalNetProfit > 0 ? "+" : ""
+        let sign = summary.totalNetProfit > 0 ? "+" : ""
 
         return VStack(alignment: .leading, spacing: 16) {
             HStack(alignment: .top) {
@@ -243,7 +267,7 @@ struct ProfitLedgerView: View {
                         Text("\(summaryWindow.rawValue)净利润")
                             .font(.subheadline.weight(.medium))
                             .foregroundStyle(.secondary)
-                        Text("毛利率 \(ValueFormatter.percent(overallMargin))")
+                        Text("毛利率 \(ValueFormatter.percent(summary.overallMargin))")
                             .font(.caption2.weight(.bold))
                             .padding(.horizontal, 7)
                             .padding(.vertical, 2)
@@ -252,7 +276,7 @@ struct ProfitLedgerView: View {
                             .monospacedDigit()
                     }
 
-                    Text("\(sign)\(ValueFormatter.currency(totalNetProfit, currency: store.displayCurrency))")
+                    Text("\(sign)\(ValueFormatter.currency(summary.totalNetProfit, currency: store.displayCurrency))")
                         .font(.system(size: 38, weight: .bold, design: .rounded))
                         .foregroundStyle(profitColor)
                         .monospacedDigit()
@@ -260,7 +284,7 @@ struct ProfitLedgerView: View {
                         .minimumScaleFactor(0.65)
                         .lineLimit(1)
 
-                    Text("统计周期内共 \(filteredRecords.count) 天已结算记录 · 总成本 \(ValueFormatter.currency(totalCost, currency: store.displayCurrency))")
+                    Text("统计周期内共 \(summary.filteredRecords.count) 天已结算记录 · 总成本 \(ValueFormatter.currency(summary.totalCost, currency: store.displayCurrency))")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .monospacedDigit()
@@ -271,19 +295,19 @@ struct ProfitLedgerView: View {
             HStack(spacing: 10) {
                 pnlTile(
                     title: "销售额",
-                    value: ValueFormatter.currency(totalRevenue, currency: store.displayCurrency, compact: true),
+                    value: ValueFormatter.currency(summary.totalRevenue, currency: store.displayCurrency, compact: true),
                     icon: "crown.fill",
                     color: Color(hex: "#EC4899")
                 )
                 pnlTile(
                     title: "渠道成本",
-                    value: ValueFormatter.currency(totalChannelCost, currency: store.displayCurrency, compact: true),
+                    value: ValueFormatter.currency(summary.totalChannelCost, currency: store.displayCurrency, compact: true),
                     icon: "server.rack",
                     color: Color(hex: "#38BDF8")
                 )
                 pnlTile(
                     title: "固定成本",
-                    value: ValueFormatter.currency(totalFixedCost, currency: store.displayCurrency, compact: true),
+                    value: ValueFormatter.currency(summary.totalFixedCost, currency: store.displayCurrency, compact: true),
                     icon: "building.2.fill",
                     color: Color(hex: "#F59E0B")
                 )
@@ -446,120 +470,17 @@ struct ProfitLedgerView: View {
         }
     }
 
-    // MARK: - Profit Trend Chart
-
-    private var profitTrendChartCard: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(chartMode == .netProfit ? "每日净利润趋势" : "每日销售额 vs 总成本")
-                        .font(.headline.weight(.semibold))
-                    if let active = activeChartRecord {
-                        Text("\(active.dateKey) · 净利 \(active.netProfit >= 0 ? "+" : "")\(ValueFormatter.currency(active.netProfit, currency: active.currency))")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(active.netProfit >= 0 ? Color(hex: "#10B981") : Color(hex: "#F43F5E"))
-                            .monospacedDigit()
-                    } else {
-                        Text("点击或拖动图表查看当日盈亏")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-
-                Spacer()
-
-                Picker("图表模式", selection: $chartMode) {
-                    ForEach(ProfitChartMode.allCases) { m in
-                        Text(m.rawValue).tag(m)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .frame(width: 145)
-            }
-
-            Chart {
-                if chartMode == .netProfit {
-                    RuleMark(y: .value("盈亏线", 0))
-                        .foregroundStyle(Color.primary.opacity(0.22))
-                        .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
-
-                    ForEach(chartRecords) { rec in
-                        BarMark(
-                            x: .value("日期", rec.dateKey),
-                            y: .value("净利润", rec.netProfit)
-                        )
-                        .foregroundStyle(rec.netProfit >= 0 ? Color(hex: "#10B981") : Color(hex: "#F43F5E"))
-                        .cornerRadius(6)
-                        .opacity(selectedChartDateKey == nil || selectedChartDateKey == rec.dateKey ? 1.0 : 0.4)
-                    }
-                } else {
-                    ForEach(chartRecords) { rec in
-                        BarMark(
-                            x: .value("日期", rec.dateKey),
-                            y: .value("金额", rec.revenue)
-                        )
-                        .foregroundStyle(by: .value("类型", "销售额"))
-                        .position(by: .value("类型", "销售额"))
-                        .cornerRadius(4)
-
-                        BarMark(
-                            x: .value("日期", rec.dateKey),
-                            y: .value("金额", rec.totalCost)
-                        )
-                        .foregroundStyle(by: .value("类型", "总成本"))
-                        .position(by: .value("类型", "总成本"))
-                        .cornerRadius(4)
-                    }
-                }
-            }
-            .chartForegroundStyleScale([
-                "销售额": Color(hex: "#EC4899"),
-                "总成本": Color(hex: "#38BDF8")
-            ])
-            .chartXSelection(value: $selectedChartDateKey)
-            .chartXAxis {
-                AxisMarks(values: .automatic(desiredCount: 5)) { value in
-                    AxisValueLabel {
-                        if let key = value.as(String.self) {
-                            Text(String(key.suffix(5)))
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                                .monospacedDigit()
-                        }
-                    }
-                }
-            }
-            .chartYAxis {
-                AxisMarks(position: .leading, values: .automatic(desiredCount: 4)) { value in
-                    AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5, dash: [3, 3]))
-                        .foregroundStyle(Color.primary.opacity(0.1))
-                    AxisValueLabel {
-                        if let num = value.as(Double.self) {
-                            Text(ValueFormatter.currency(num, currency: store.displayCurrency, compact: true))
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                                .monospacedDigit()
-                        }
-                    }
-                }
-            }
-            .frame(height: 200)
-        }
-        .padding(18)
-        .liquidGlassCard(cornerRadius: 24)
-    }
-
     // MARK: - Historical Audit Ledger
 
-    private var ledgerHistorySection: some View {
-        VStack(alignment: .leading, spacing: 12) {
+    private func ledgerHistorySection(summary: ProfitLedgerSummary) -> some View {
+        LazyVStack(alignment: .leading, spacing: 12) {
             GlassSectionHeader(
                 title: "每日利润审查账本",
                 subtitle: "记录每天销售额、各渠道成本与固定成本，点击查看逐渠道明细",
-                trailingText: "\(filteredRecords.count) 条"
+                trailingText: "\(summary.filteredRecords.count) 条"
             )
 
-            if filteredRecords.isEmpty {
+            if summary.filteredRecords.isEmpty {
                 VStack(spacing: 10) {
                     Image(systemName: "doc.text.magnifyingglass")
                         .font(.title2)
@@ -575,79 +496,14 @@ struct ProfitLedgerView: View {
                 .frame(maxWidth: .infinity)
                 .liquidGlassCard(cornerRadius: 22)
             } else {
-                ForEach(filteredRecords) { rec in
+                ForEach(summary.filteredRecords) { rec in
                     NavigationLink(value: rec) {
-                        dailyRecordRow(rec)
+                        DailyProfitRecordRow(rec: rec)
                     }
                     .buttonStyle(.plain)
                 }
             }
         }
-    }
-
-    private func dailyRecordRow(_ rec: DailyProfitRecord) -> some View {
-        let isPositive = rec.netProfit >= 0
-        let profitColor = isPositive ? Color(hex: "#10B981") : Color(hex: "#F43F5E")
-        let sign = rec.netProfit > 0 ? "+" : ""
-
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .center) {
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 6) {
-                        Text(rec.dateKey)
-                            .font(.headline.weight(.bold))
-                            .monospacedDigit()
-                        Label(rec.triggerSource.badgeTitle, systemImage: rec.triggerSource.iconName)
-                            .font(.caption2.weight(.semibold))
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(Color.primary.opacity(0.08), in: Capsule())
-                            .foregroundStyle(.secondary)
-                        if rec.hasAnyError {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .font(.caption2)
-                                .foregroundStyle(.orange)
-                        }
-                    }
-                    Text("\(rec.channelCosts.count) 个成本渠道 · 结算于 \(DateFormatters.shortTime.string(from: rec.settledAt))")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .monospacedDigit()
-                }
-
-                Spacer()
-
-                VStack(alignment: .trailing, spacing: 2) {
-                    Text("\(sign)\(ValueFormatter.currency(rec.netProfit, currency: rec.currency))")
-                        .font(.title3.weight(.bold))
-                        .foregroundStyle(profitColor)
-                        .monospacedDigit()
-                    Text("毛利 \(ValueFormatter.percent(rec.profitMargin))")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(profitColor.opacity(0.85))
-                        .monospacedDigit()
-                }
-            }
-
-            HStack(spacing: 10) {
-                Text("销售 \(ValueFormatter.currency(rec.revenue, currency: rec.currency))")
-                    .foregroundStyle(Color(hex: "#EC4899"))
-                Text("·")
-                Text("渠道 \(ValueFormatter.currency(rec.totalChannelCost, currency: rec.currency))")
-                    .foregroundStyle(Color(hex: "#38BDF8"))
-                Text("·")
-                Text("固定 \(ValueFormatter.currency(rec.fixedCost, currency: rec.currency))")
-                    .foregroundStyle(Color(hex: "#F59E0B"))
-                Spacer()
-                Image(systemName: "chevron.right")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.tertiary)
-            }
-            .font(.caption2.weight(.medium))
-            .monospacedDigit()
-        }
-        .padding(16)
-        .liquidGlassCard(cornerRadius: 22, interactive: true)
     }
 
     // MARK: - Backfill Sheet (Custom Date Range + Quick Presets)
@@ -895,7 +751,6 @@ struct ProfitLedgerView: View {
                     Button("应用") {
                         withAnimation(.spring(response: 0.34, dampingFraction: 0.84)) {
                             summaryWindow = .custom
-                            selectedChartDateKey = nil
                         }
                         showCustomFilterSheet = false
                     }
@@ -951,5 +806,263 @@ struct ProfitLedgerView: View {
                 .padding(.vertical, 8)
         }
         .glassButtonStyle()
+    }
+}
+
+// MARK: - Isolated Profit Trend Chart Card
+
+private struct ProfitTrendChartCard: View {
+    let chartRecords: [DailyProfitRecord]
+    let currency: DisplayCurrency
+
+    @State private var chartMode: ProfitChartMode = .netProfit
+    @State private var selectedChartDateKey: String? = nil
+
+    private var activeChartRecord: DailyProfitRecord? {
+        guard let key = selectedChartDateKey else { return nil }
+        return chartRecords.first(where: { $0.dateKey == key })
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(chartMode == .netProfit ? "每日净利润趋势" : "每日销售额 vs 总成本")
+                        .font(.headline.weight(.semibold))
+                    if let active = activeChartRecord {
+                        Text("\(active.dateKey) · 净利 \(active.netProfit >= 0 ? "+" : "")\(ValueFormatter.currency(active.netProfit, currency: active.currency))")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(active.netProfit >= 0 ? Color(hex: "#10B981") : Color(hex: "#F43F5E"))
+                            .monospacedDigit()
+                            .lineLimit(1)
+                    } else {
+                        Text("点击或拖动图表查看当日盈亏")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+
+                Spacer()
+
+                Picker("图表模式", selection: $chartMode) {
+                    ForEach(ProfitChartMode.allCases) { m in
+                        Text(m.rawValue).tag(m)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 145)
+            }
+
+            Chart {
+                if chartMode == .netProfit {
+                    RuleMark(y: .value("盈亏线", 0))
+                        .foregroundStyle(Color.primary.opacity(0.22))
+                        .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
+
+                    ForEach(chartRecords) { rec in
+                        BarMark(
+                            x: .value("日期", rec.dateKey),
+                            y: .value("净利润", rec.netProfit)
+                        )
+                        .foregroundStyle(rec.netProfit >= 0 ? Color(hex: "#10B981") : Color(hex: "#F43F5E"))
+                        .cornerRadius(6)
+                        .opacity(selectedChartDateKey == nil || selectedChartDateKey == rec.dateKey ? 1.0 : 0.4)
+                    }
+                } else {
+                    ForEach(chartRecords) { rec in
+                        BarMark(
+                            x: .value("日期", rec.dateKey),
+                            y: .value("金额", rec.revenue)
+                        )
+                        .foregroundStyle(by: .value("类型", "销售额"))
+                        .position(by: .value("类型", "销售额"))
+                        .cornerRadius(4)
+
+                        BarMark(
+                            x: .value("日期", rec.dateKey),
+                            y: .value("金额", rec.totalCost)
+                        )
+                        .foregroundStyle(by: .value("类型", "总成本"))
+                        .position(by: .value("类型", "总成本"))
+                        .cornerRadius(4)
+                    }
+                }
+            }
+            .chartForegroundStyleScale([
+                "销售额": Color(hex: "#EC4899"),
+                "总成本": Color(hex: "#38BDF8")
+            ])
+            .chartXSelection(value: $selectedChartDateKey)
+            .chartXAxis {
+                AxisMarks(values: .automatic(desiredCount: 5)) { value in
+                    AxisValueLabel {
+                        if let key = value.as(String.self) {
+                            Text(String(key.suffix(5)))
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .monospacedDigit()
+                        }
+                    }
+                }
+            }
+            .chartYAxis {
+                AxisMarks(position: .leading, values: .automatic(desiredCount: 4)) { value in
+                    AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5, dash: [3, 3]))
+                        .foregroundStyle(Color.primary.opacity(0.1))
+                    AxisValueLabel {
+                        if let num = value.as(Double.self) {
+                            Text(ValueFormatter.currency(num, currency: currency, compact: true))
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .monospacedDigit()
+                        }
+                    }
+                }
+            }
+            .frame(height: 200)
+        }
+        .padding(18)
+        .liquidGlassCard(cornerRadius: 24)
+        .onChange(of: chartRecords.map(\.dateKey)) { _, keys in
+            if let current = selectedChartDateKey, !keys.contains(current) {
+                selectedChartDateKey = nil
+            }
+        }
+    }
+}
+
+// MARK: - Lightweight Daily Record Row
+
+private struct DailyProfitRecordRow: View {
+    let rec: DailyProfitRecord
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        let isPositive = rec.netProfit >= 0
+        let profitColor = isPositive ? Color(hex: "#10B981") : Color(hex: "#F43F5E")
+        let sign = rec.netProfit > 0 ? "+" : ""
+        let shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
+
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center) {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(rec.dateKey)
+                            .font(.headline.weight(.bold))
+                            .monospacedDigit()
+                        Label(rec.triggerSource.badgeTitle, systemImage: rec.triggerSource.iconName)
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(Color.primary.opacity(0.08), in: Capsule())
+                            .foregroundStyle(.secondary)
+                        if rec.hasAnyError {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.caption2)
+                                .foregroundStyle(.orange)
+                        }
+                    }
+                    Text("\(rec.channelCosts.count) 个成本渠道 · 结算于 \(DateFormatters.shortTime.string(from: rec.settledAt))")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                }
+
+                Spacer()
+
+                VStack(alignment: .trailing, spacing: 2) {
+                    Text("\(sign)\(ValueFormatter.currency(rec.netProfit, currency: rec.currency))")
+                        .font(.title3.weight(.bold))
+                        .foregroundStyle(profitColor)
+                        .monospacedDigit()
+                    Text("毛利 \(ValueFormatter.percent(rec.profitMargin))")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(profitColor.opacity(0.85))
+                        .monospacedDigit()
+                }
+            }
+
+            HStack(spacing: 10) {
+                Text("销售 \(ValueFormatter.currency(rec.revenue, currency: rec.currency))")
+                    .foregroundStyle(Color(hex: "#EC4899"))
+                Text("·")
+                Text("渠道 \(ValueFormatter.currency(rec.totalChannelCost, currency: rec.currency))")
+                    .foregroundStyle(Color(hex: "#38BDF8"))
+                Text("·")
+                Text("固定 \(ValueFormatter.currency(rec.fixedCost, currency: rec.currency))")
+                    .foregroundStyle(Color(hex: "#F59E0B"))
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+            }
+            .font(.caption2.weight(.medium))
+            .monospacedDigit()
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            shape.fill(colorScheme == .dark ? Color.white.opacity(0.07) : Color.white.opacity(0.78))
+        )
+        .overlay(
+            shape
+                .strokeBorder(
+                    Color.primary.opacity(colorScheme == .dark ? 0.11 : 0.08),
+                    lineWidth: 0.6
+                )
+                .allowsHitTesting(false)
+        )
+        .contentShape(shape)
+    }
+}
+
+// MARK: - On-Demand CSV Export
+
+private struct ProfitLedgerCSVDocument: Transferable, Sendable {
+    let records: [DailyProfitRecord]
+
+    static var transferRepresentation: some TransferRepresentation {
+        DataRepresentation(exportedContentType: .commaSeparatedText) { document in
+            Data(Self.formatCSV(records: document.records).utf8)
+        }
+    }
+
+    private static func formatCSV(records: [DailyProfitRecord]) -> String {
+        var lines: [String] = []
+        lines.append("\u{FEFF}日期,货币,主站点,销售额,上游渠道总成本,固定成本,总成本,净利润,毛利率(%),各渠道成本明细,结算方式,结算时间,备注")
+
+        let df = DateFormatter()
+        df.dateFormat = "yyyy-MM-dd HH:mm:ss"
+
+        for rec in records {
+            let channelSummary = rec.channelCosts.map { ch in
+                "\(ch.stationName):\(String(format: "%.2f", ch.convertedCost))(\(ch.provider.formatRawAmount(ch.rawAmount))x\(ValueFormatter.rate(ch.exchangeRate)))"
+            }.joined(separator: " | ")
+
+            let row: [String] = [
+                rec.dateKey,
+                rec.currency.rawValue,
+                csvEscape(rec.sales?.stationName ?? "未配置主站点"),
+                String(format: "%.2f", rec.revenue),
+                String(format: "%.2f", rec.totalChannelCost),
+                String(format: "%.2f", rec.fixedCost),
+                String(format: "%.2f", rec.totalCost),
+                String(format: "%.2f", rec.netProfit),
+                String(format: "%.2f", rec.profitMargin * 100),
+                csvEscape(channelSummary),
+                rec.triggerSource.badgeTitle,
+                df.string(from: rec.settledAt),
+                csvEscape(rec.note)
+            ]
+            lines.append(row.joined(separator: ","))
+        }
+
+        return lines.joined(separator: "\n")
+    }
+
+    private static func csvEscape(_ raw: String) -> String {
+        let escaped = raw.replacingOccurrences(of: "\"", with: "\"\"")
+        return "\"\(escaped)\""
     }
 }

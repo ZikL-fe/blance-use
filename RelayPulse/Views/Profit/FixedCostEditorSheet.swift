@@ -54,7 +54,17 @@ struct FixedCostEditorSheet: View {
                                     .padding(.vertical, 8)
                             } else {
                                 ForEach(ledger.fixedCostItems) { item in
-                                    fixedCostRow(item)
+                                    FixedCostItemRow(
+                                        item: item,
+                                        currencySymbol: store.displayCurrency.symbol,
+                                        onToggle: { ledger.toggleFixedCost(item) },
+                                        onUpdateAmount: { newAmount in
+                                            var updated = item
+                                            updated.dailyAmount = newAmount
+                                            ledger.updateFixedCost(updated)
+                                        },
+                                        onDelete: { ledger.deleteFixedCost(item) }
+                                    )
                                 }
                             }
                         }
@@ -133,22 +143,44 @@ struct FixedCostEditorSheet: View {
         }
     }
 
-    private func fixedCostRow(_ item: FixedCostItem) -> some View {
-        let amountBinding = Binding<String>(
-            get: { String(format: item.dailyAmount.truncatingRemainder(dividingBy: 1) == 0 ? "%.0f" : "%.2f", item.dailyAmount) },
-            set: { raw in
-                if let val = Double(raw.replacingOccurrences(of: ",", with: ".")), val >= 0 {
-                    var updated = item
-                    updated.dailyAmount = val
-                    ledger.updateFixedCost(updated)
-                }
-            }
-        )
+    private func addNewItem() {
+        let cleanedAmount = Double(newDailyAmountText.replacingOccurrences(of: ",", with: ".")) ?? 0
+        ledger.addFixedCost(name: newName, dailyAmount: max(0, cleanedAmount), note: newNote)
+        newName = ""
+        newDailyAmountText = ""
+        newMonthlyHelperText = ""
+        newNote = ""
+    }
+}
 
-        return HStack(spacing: 10) {
-            Button {
-                ledger.toggleFixedCost(item)
-            } label: {
+private struct FixedCostItemRow: View {
+    let item: FixedCostItem
+    let currencySymbol: String
+    let onToggle: () -> Void
+    let onUpdateAmount: (Double) -> Void
+    let onDelete: () -> Void
+
+    @State private var amountText: String
+    @FocusState private var isAmountFocused: Bool
+
+    init(
+        item: FixedCostItem,
+        currencySymbol: String,
+        onToggle: @escaping () -> Void,
+        onUpdateAmount: @escaping (Double) -> Void,
+        onDelete: @escaping () -> Void
+    ) {
+        self.item = item
+        self.currencySymbol = currencySymbol
+        self.onToggle = onToggle
+        self.onUpdateAmount = onUpdateAmount
+        self.onDelete = onDelete
+        self._amountText = State(initialValue: Self.formatAmount(item.dailyAmount))
+    }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Button(action: onToggle) {
                 Image(systemName: item.isEnabled ? "checkmark.circle.fill" : "circle")
                     .foregroundStyle(item.isEnabled ? Color(hex: "#F59E0B") : .secondary)
             }
@@ -168,23 +200,49 @@ struct FixedCostEditorSheet: View {
             Spacer()
 
             HStack(spacing: 4) {
-                Text(store.displayCurrency.symbol)
+                Text(currencySymbol)
                     .font(.caption.weight(.bold))
                     .foregroundStyle(.secondary)
-                TextField("0", text: amountBinding)
+                TextField("0", text: $amountText)
                     .keyboardType(.decimalPad)
                     .multilineTextAlignment(.trailing)
                     .font(.subheadline.weight(.bold))
                     .monospacedDigit()
+                    .focused($isAmountFocused)
                     .frame(width: 72)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 6)
                     .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .onChange(of: amountText) { _, raw in
+                        if let val = Self.parseAmount(raw), val >= 0 {
+                            if abs(val - item.dailyAmount) > 1e-9 {
+                                onUpdateAmount(val)
+                            }
+                        }
+                    }
+                    .onChange(of: isAmountFocused) { _, focused in
+                        if !focused {
+                            commitAndNormalizeInput()
+                        }
+                    }
+                    .onSubmit {
+                        commitAndNormalizeInput()
+                    }
+                    .onChange(of: item.dailyAmount) { _, newValue in
+                        guard !isAmountFocused else { return }
+                        let currentParsed = Self.parseAmount(amountText)
+                        if currentParsed == nil || abs((currentParsed ?? 0) - newValue) > 1e-9 {
+                            amountText = Self.formatAmount(newValue)
+                        }
+                    }
+                    .onDisappear {
+                        if isAmountFocused {
+                            commitAndNormalizeInput()
+                        }
+                    }
             }
 
-            Button(role: .destructive) {
-                ledger.deleteFixedCost(item)
-            } label: {
+            Button(role: .destructive, action: onDelete) {
                 Image(systemName: "trash")
                     .font(.caption)
                     .foregroundStyle(.red.opacity(0.8))
@@ -194,12 +252,37 @@ struct FixedCostEditorSheet: View {
         .padding(.vertical, 4)
     }
 
-    private func addNewItem() {
-        let cleanedAmount = Double(newDailyAmountText.replacingOccurrences(of: ",", with: ".")) ?? 0
-        ledger.addFixedCost(name: newName, dailyAmount: max(0, cleanedAmount), note: newNote)
-        newName = ""
-        newDailyAmountText = ""
-        newMonthlyHelperText = ""
-        newNote = ""
+    private func commitAndNormalizeInput() {
+        let trimmed = amountText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            if item.dailyAmount != 0 {
+                onUpdateAmount(0)
+            }
+            amountText = Self.formatAmount(0)
+            return
+        }
+        if let val = Self.parseAmount(trimmed), val >= 0 {
+            if abs(val - item.dailyAmount) > 1e-9 {
+                onUpdateAmount(val)
+            }
+            amountText = Self.formatAmount(val)
+        } else {
+            amountText = Self.formatAmount(item.dailyAmount)
+        }
+    }
+
+    private static func parseAmount(_ raw: String) -> Double? {
+        let normalized = raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: ",", with: ".")
+        guard !normalized.isEmpty, let value = Double(normalized), value.isFinite else {
+            return nil
+        }
+        return value
+    }
+
+    private static func formatAmount(_ amount: Double) -> String {
+        let safe = amount.isFinite ? max(0, amount) : 0
+        return String(format: safe.truncatingRemainder(dividingBy: 1) == 0 ? "%.0f" : "%.2f", safe)
     }
 }

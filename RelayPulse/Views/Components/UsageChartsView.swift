@@ -28,8 +28,18 @@ struct SpendTrendChartCard: View {
     private var selectedPoint: UsageBucketPoint? {
         guard let selectedDate, !points.isEmpty else { return nil }
         return points.min(by: {
-            abs($0.date.timeIntervalSince(selectedDate)) < abs($1.date.timeIntervalSince(selectedDate))
+            abs(selectionAnchorDate(for: $0.date).timeIntervalSince(selectedDate))
+                < abs(selectionAnchorDate(for: $1.date).timeIntervalSince(selectedDate))
         })
+    }
+
+    private func selectionAnchorDate(for bucketStart: Date) -> Date {
+        guard chartStyle == .bar else { return bucketStart }
+        let unit: Calendar.Component = isHourly ? .hour : .day
+        if let bucketEnd = Calendar.current.date(byAdding: unit, value: 1, to: bucketStart) {
+            return bucketStart.addingTimeInterval(bucketEnd.timeIntervalSince(bucketStart) / 2.0)
+        }
+        return bucketStart.addingTimeInterval(isHourly ? 1800 : 43200)
     }
 
     private var peakCost: Double {
@@ -69,6 +79,8 @@ struct SpendTrendChartCard: View {
                                     .monospacedDigit()
                             }
                         }
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
                         .transition(.opacity)
                     } else {
                         HStack(spacing: 10) {
@@ -79,6 +91,8 @@ struct SpendTrendChartCard: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .monospacedDigit()
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
                     }
                 }
 
@@ -170,7 +184,7 @@ struct SpendTrendChartCard: View {
                     }
 
                     if let active = selectedPoint {
-                        RuleMark(x: .value("选中", active.date))
+                        RuleMark(x: .value("选中", selectionAnchorDate(for: active.date)))
                             .foregroundStyle(accentColor.opacity(0.45))
                             .lineStyle(StrokeStyle(lineWidth: 1.2, dash: [4, 4]))
                     }
@@ -204,26 +218,37 @@ struct SpendTrendChartCard: View {
                 }
                 .frame(height: 205)
 
-                // Detail bar when scrubbing
-                if let active = selectedPoint {
-                    HStack(spacing: 14) {
-                        Label(
-                            "\(ValueFormatter.requests(active.requests)) \(provider?.requestUnitLabel ?? "次")\(provider == .remail ? "订单" : "请求")",
-                            systemImage: provider == .remail ? "envelope.open.fill" : "arrow.up.arrow.down"
-                        )
-                        if active.totalTokens > 0 || provider != .remail {
-                            Label("\(ValueFormatter.tokens(active.totalTokens)) Tokens", systemImage: "text.word.spacing")
+                // Detail bar slot with stable height to prevent layout jump while scrubbing
+                Group {
+                    if let active = selectedPoint {
+                        HStack(spacing: 14) {
+                            Label(
+                                "\(ValueFormatter.requests(active.requests)) \(provider?.requestUnitLabel ?? "次")\(provider == .remail ? "订单" : "请求")",
+                                systemImage: provider == .remail ? "envelope.open.fill" : "arrow.up.arrow.down"
+                            )
+                            if active.totalTokens > 0 || provider != .remail {
+                                Label("\(ValueFormatter.tokens(active.totalTokens)) Tokens", systemImage: "text.word.spacing")
+                            }
+                            Spacer()
                         }
-                        Spacer()
+                        .foregroundStyle(.secondary)
+                        .transition(.opacity)
+                    } else {
+                        HStack(spacing: 8) {
+                            Label("拖动或点击图表查看各时段明细", systemImage: "hand.draw")
+                            Spacer()
+                        }
+                        .foregroundStyle(.tertiary)
                     }
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(.secondary)
-                    .monospacedDigit()
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .liquidGlassPill(interactive: false)
-                    .transition(.opacity.combined(with: .move(edge: .bottom)))
                 }
+                .font(.caption2.weight(.medium))
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+                .monospacedDigit()
+                .padding(.horizontal, 12)
+                .frame(maxWidth: .infinity)
+                .frame(height: 32)
+                .liquidGlassPill(interactive: false)
             }
         }
         .padding(18)
