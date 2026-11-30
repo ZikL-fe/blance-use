@@ -130,22 +130,30 @@ enum Sub2APIClient {
             return (result.snapshot, creds, result.userID, nil)
         } catch RelayAPIError.unauthorized {
             // Try refresh token, then password re-login
-            if let refresh = creds.refreshToken, !refresh.isEmpty,
-               let refreshed = try? await performTokenRefresh(baseURL: baseURL, refreshToken: refresh, session: session),
-               let newAccess = refreshed.accessToken, !newAccess.isEmpty {
-                creds.accessToken = newAccess
-                if let newRefresh = refreshed.refreshToken, !newRefresh.isEmpty {
-                    creds.refreshToken = newRefresh
+            if let refresh = creds.refreshToken, !refresh.isEmpty {
+                let refreshed: Sub2APILoginData?
+                do {
+                    refreshed = try await performTokenRefresh(baseURL: baseURL, refreshToken: refresh, session: session)
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    refreshed = nil
                 }
-                token = newAccess
-                let result = try await fetchDashboardBundle(
-                    station: station,
-                    token: token,
-                    cookie: creds.sessionCookie,
-                    range: range,
-                    session: session
-                )
-                return (result.snapshot, creds, result.userID, nil)
+                if let refreshed, let newAccess = refreshed.accessToken, !newAccess.isEmpty {
+                    creds.accessToken = newAccess
+                    if let newRefresh = refreshed.refreshToken, !newRefresh.isEmpty {
+                        creds.refreshToken = newRefresh
+                    }
+                    token = newAccess
+                    let result = try await fetchDashboardBundle(
+                        station: station,
+                        token: token,
+                        cookie: creds.sessionCookie,
+                        range: range,
+                        session: session
+                    )
+                    return (result.snapshot, creds, result.userID, nil)
+                }
             }
 
             if station.authMethod == .password,
@@ -230,12 +238,12 @@ enum Sub2APIClient {
         )
 
         let profile = try await profileTask
-        let trendPointsRaw = (try? await trendTask) ?? []
-        let modelsRaw = (try? await modelsTask) ?? []
+        let trendPointsRaw = try await trendTask
+        let modelsRaw = try await modelsTask
 
         let cal = Calendar.current
         let parsedPoints: [UsageBucketPoint] = trendPointsRaw.compactMap { pt in
-            guard let date = DateFormatters.parseTrendDate(pt.date) else { return nil }
+            guard let rawDate = pt.date, let date = DateFormatters.parseTrendDate(rawDate) else { return nil }
             let bucketKey: String
             let normalizedDate: Date
             if range.isSingleDay {
@@ -277,7 +285,7 @@ enum Sub2APIClient {
             let outputTokens = m.outputTokens?.value ?? 0
             let totalTokens = m.totalTokens?.value ?? (inputTokens + outputTokens + cacheTokens)
             return ModelUsageStat(
-                modelName: m.model.isEmpty ? "unknown" : m.model,
+                modelName: nonEmpty(m.model) ?? "unknown",
                 requests: m.requests?.value ?? 0,
                 inputTokens: inputTokens,
                 outputTokens: outputTokens,
@@ -401,9 +409,11 @@ enum Sub2APIClient {
         let (data, httpResp) = try await execute(request, session: session)
         let envelope = try decodeEnvelope(Sub2APIEnvelope<Sub2APIUserDTO>.self, from: data, statusCode: httpResp.statusCode)
         guard envelope.isSuccess, let user = envelope.data else {
-            throw httpResp.statusCode == 401
-                ? RelayAPIError.unauthorized(envelope.message ?? "Token 无效")
-                : RelayAPIError.serverError(envelope.message ?? "获取用户信息失败")
+            let msg = nonEmpty(envelope.message) ?? "获取用户信息失败"
+            if httpResp.statusCode == 401 || isAuthError(code: envelope.code, message: msg) {
+                throw RelayAPIError.unauthorized(msg)
+            }
+            throw RelayAPIError.serverError(msg)
         }
         return user
     }
@@ -438,6 +448,13 @@ enum Sub2APIClient {
 
         let (data, httpResp) = try await execute(request, session: session)
         let envelope = try decodeEnvelope(Sub2APIEnvelope<Sub2APITrendResponse>.self, from: data, statusCode: httpResp.statusCode)
+        guard envelope.isSuccess else {
+            let msg = nonEmpty(envelope.message) ?? "获取趋势数据失败"
+            if isAuthError(code: envelope.code, message: msg) {
+                throw RelayAPIError.unauthorized(msg)
+            }
+            throw RelayAPIError.serverError(msg)
+        }
         return envelope.data?.trend ?? []
     }
 
@@ -469,6 +486,13 @@ enum Sub2APIClient {
 
         let (data, httpResp) = try await execute(request, session: session)
         let envelope = try decodeEnvelope(Sub2APIEnvelope<Sub2APIModelsResponse>.self, from: data, statusCode: httpResp.statusCode)
+        guard envelope.isSuccess else {
+            let msg = nonEmpty(envelope.message) ?? "获取模型统计失败"
+            if isAuthError(code: envelope.code, message: msg) {
+                throw RelayAPIError.unauthorized(msg)
+            }
+            throw RelayAPIError.serverError(msg)
+        }
         return envelope.data?.models ?? []
     }
 
@@ -506,13 +530,15 @@ enum Sub2APIClient {
         session: URLSession
     ) async throws -> StationUsageSnapshot {
         let usage = try await fetchV1UsageFallback(baseURL: station.normalizedBaseURL, apiKey: apiKey, session: session)
-        let costUSD = range.preset == .today
+        let isTodayRange = range.preset == .today
+            || (range.isSingleDay && Calendar.current.isDateInToday(range.resolvedInterval.start))
+        let costUSD = isTodayRange
             ? (usage.todayCost?.value ?? usage.totalCost?.value ?? 0)
             : (usage.totalCost?.value ?? usage.totalUsed?.value ?? 0)
         let models = (usage.modelStats ?? []).map { m in
             let mCost = m.effectiveCostUSD
             return ModelUsageStat(
-                modelName: m.model,
+                modelName: nonEmpty(m.model) ?? "unknown",
                 requests: m.requests?.value ?? 0,
                 inputTokens: m.inputTokens?.value ?? 0,
                 outputTokens: m.outputTokens?.value ?? 0,
@@ -545,17 +571,41 @@ enum Sub2APIClient {
     // MARK: - Helpers
 
     private static func execute(_ request: URLRequest, session: URLSession) async throws -> (Data, HTTPURLResponse) {
+        try Task.checkCancellation()
         do {
             let (data, response) = try await session.data(for: request)
             guard let httpResp = response as? HTTPURLResponse else {
                 throw RelayAPIError.networkError("无效的服务器响应")
             }
             return (data, httpResp)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let urlError as URLError where urlError.code == .cancelled {
+            throw CancellationError()
         } catch let error as RelayAPIError {
             throw error
         } catch {
             throw RelayAPIError.networkError(error.localizedDescription)
         }
+    }
+
+    private static func isAuthError(code: Int?, message: String?) -> Bool {
+        if code == 401 {
+            return true
+        }
+        guard let lower = message?.lowercased() else { return false }
+        return lower.contains("unauth")
+            || lower.contains("invalid token")
+            || lower.contains("token expired")
+            || lower.contains("expired")
+            || lower.contains("not logged in")
+            || lower.contains("未登录")
+            || lower.contains("未授权")
+            || lower.contains("登录已过期")
+            || lower.contains("令牌无效")
+            || lower.contains("token 无效")
+            || lower.contains("token无效")
+            || lower.contains("认证失败")
     }
 
     private static func decodeEnvelope<T: Decodable>(

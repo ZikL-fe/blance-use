@@ -225,14 +225,15 @@ enum RemailAPIClient {
         } catch is CancellationError {
             throw CancellationError()
         } catch {
+            try Task.checkCancellation()
             // Fallback to wallet transactions ONLY if /v1/open/orders itself failed
-            let txs = (try? await fetchTransactionsPaced(
+            let txs = try await fetchTransactionsPaced(
                 baseURL: baseURL,
                 apiKey: token,
                 startDate: interval.start,
                 endDate: interval.end,
                 session: session
-            )) ?? []
+            )
             let snapshot = aggregateTransactions(
                 transactions: txs,
                 profile: profile,
@@ -465,7 +466,8 @@ enum RemailAPIClient {
         )
 
         let rankMap = Dictionary(
-            uniqueKeysWithValues: (dash.projectCodeRanking ?? []).map { ($0.name, $0.count?.value ?? 0) }
+            (dash.projectCodeRanking ?? []).map { ($0.name, $0.count?.value ?? 0) },
+            uniquingKeysWith: +
         )
         let projectStats: [ModelUsageStat] = (dash.projectSeries ?? []).compactMap { series in
             let sumSpend = (series.spend ?? []).reduce(0) { $0 + max(0, $1.value) }
@@ -691,7 +693,7 @@ enum RemailAPIClient {
             }
 
             if let existing = bucketMap[bucketKey] {
-                let sumRaw = max(0, existing.costUSD + delta)
+                let sumRaw = existing.costUSD + delta
                 bucketMap[bucketKey] = UsageBucketPoint(
                     bucketKey: bucketKey,
                     date: existing.date,
@@ -701,10 +703,9 @@ enum RemailAPIClient {
                     cacheTokens: 0,
                     totalTokens: 0,
                     costUSD: sumRaw,
-                    convertedCost: station.convertToDisplayCurrency(sumRaw)
+                    convertedCost: 0
                 )
             } else {
-                let safeRaw = max(0, delta)
                 bucketMap[bucketKey] = UsageBucketPoint(
                     bucketKey: bucketKey,
                     date: normalizedDate,
@@ -713,14 +714,14 @@ enum RemailAPIClient {
                     outputTokens: 0,
                     cacheTokens: 0,
                     totalTokens: 0,
-                    costUSD: safeRaw,
-                    convertedCost: station.convertToDisplayCurrency(safeRaw)
+                    costUSD: delta,
+                    convertedCost: 0
                 )
             }
 
             let catName = nonEmpty(tx.bizType) ?? "钱包消费"
             if let existingCat = categoryMap[catName] {
-                let sumRaw = max(0, existingCat.costUSD + delta)
+                let sumRaw = existingCat.costUSD + delta
                 categoryMap[catName] = ModelUsageStat(
                     modelName: catName,
                     requests: existingCat.requests + reqIncrement,
@@ -729,10 +730,9 @@ enum RemailAPIClient {
                     cacheTokens: 0,
                     totalTokens: 0,
                     costUSD: sumRaw,
-                    convertedCost: station.convertToDisplayCurrency(sumRaw)
+                    convertedCost: 0
                 )
             } else {
-                let safeRaw = max(0, delta)
                 categoryMap[catName] = ModelUsageStat(
                     modelName: catName,
                     requests: reqIncrement,
@@ -740,18 +740,45 @@ enum RemailAPIClient {
                     outputTokens: 0,
                     cacheTokens: 0,
                     totalTokens: 0,
-                    costUSD: safeRaw,
-                    convertedCost: station.convertToDisplayCurrency(safeRaw)
+                    costUSD: delta,
+                    convertedCost: 0
                 )
             }
         }
 
+        let clampedBuckets: [UsageBucketPoint] = bucketMap.values.map { pt in
+            let safeCost = max(0, pt.costUSD)
+            return UsageBucketPoint(
+                bucketKey: pt.bucketKey,
+                date: pt.date,
+                requests: pt.requests,
+                inputTokens: pt.inputTokens,
+                outputTokens: pt.outputTokens,
+                cacheTokens: pt.cacheTokens,
+                totalTokens: pt.totalTokens,
+                costUSD: safeCost,
+                convertedCost: station.convertToDisplayCurrency(safeCost)
+            )
+        }
         let filledPoints = RelayAPIService.fillMissingBuckets(
-            points: Array(bucketMap.values),
+            points: clampedBuckets,
             range: range,
             exchangeRate: station.exchangeRate
         )
-        let sortedCats = categoryMap.values.sorted { $0.convertedCost > $1.convertedCost }
+        let sortedCats = categoryMap.values.map { cat in
+            let safeCost = max(0, cat.costUSD)
+            return ModelUsageStat(
+                modelName: cat.modelName,
+                requests: cat.requests,
+                inputTokens: cat.inputTokens,
+                outputTokens: cat.outputTokens,
+                cacheTokens: cat.cacheTokens,
+                totalTokens: cat.totalTokens,
+                costUSD: safeCost,
+                convertedCost: station.convertToDisplayCurrency(safeCost)
+            )
+        }
+        .sorted { $0.convertedCost > $1.convertedCost }
         let totalRaw = filledPoints.reduce(0) { $0 + $1.costUSD }
         let totalReqs = filledPoints.reduce(Int64(0)) { $0 + $1.requests }
 
@@ -1040,6 +1067,8 @@ enum RemailAPIClient {
             }
             return (data, httpResp)
         } catch is CancellationError {
+            throw CancellationError()
+        } catch let urlError as URLError where urlError.code == .cancelled {
             throw CancellationError()
         } catch let error as RelayAPIError {
             throw error

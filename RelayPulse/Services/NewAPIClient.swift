@@ -29,6 +29,7 @@ enum NewAPIClient {
         var creds = credentials
 
         let statusInfo = await fetchSiteStatus(baseURL: baseURL, fallbackQuotaPerUnit: station.quotaPerUnit, session: session)
+        try Task.checkCancellation()
         let quotaPerUnit = statusInfo.quotaPerUnit
 
         switch station.authMethod {
@@ -59,13 +60,19 @@ enum NewAPIClient {
             // On NewAPI v1.0, login response's embedded user object may omit quota; fetch /api/user/self to get full balance!
             let fullUser: NewAPIUserDTO
             if outcome.user.quota == nil {
-                fullUser = (try? await fetchSelfUser(
-                    baseURL: baseURL,
-                    cookie: creds.sessionCookie,
-                    token: creds.accessToken,
-                    userID: userIDStr,
-                    session: session
-                )) ?? outcome.user
+                do {
+                    fullUser = try await fetchSelfUser(
+                        baseURL: baseURL,
+                        cookie: creds.sessionCookie,
+                        token: creds.accessToken,
+                        userID: userIDStr,
+                        session: session
+                    )
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    fullUser = outcome.user
+                }
             } else {
                 fullUser = outcome.user
             }
@@ -91,7 +98,7 @@ enum NewAPIClient {
             creds.accessToken = cleaned
 
             // Support pasting raw Cookie string (`session=...` or `...=...; ...`) in addition to Bearer token
-            let looksLikeCookie = cleaned.contains("=") && !cleaned.lowercased().hasPrefix("sk-") && !cleaned.hasPrefix("eyJ")
+            let looksLikeCookie = isCookieString(cleaned)
             var tokenHeader: String? = looksLikeCookie ? nil : cleaned
             var cookieHeader: String? = looksLikeCookie ? cleaned : nil
             var effectiveUID = nonEmpty(station.userID) ?? extractJWTSubject(cleaned) ?? ""
@@ -99,14 +106,23 @@ enum NewAPIClient {
             // If user logged in via WebLoginSheet (Cookie mode) on NewAPI v1.0, exchange the refresh cookie for a fresh Bearer access_token!
             if looksLikeCookie, let cookie = cookieHeader {
                 creds.sessionCookie = cookie
-                if let refreshed = try? await performAuthRefresh(baseURL: baseURL, cookie: cookie, sessionID: creds.sessionID, session: session) {
+                do {
+                    let refreshed = try await performAuthRefresh(baseURL: baseURL, cookie: cookie, sessionID: creds.sessionID, session: session)
                     tokenHeader = refreshed.accessToken
-                    cookieHeader = refreshed.sessionCookie ?? cookie
-                    creds.sessionCookie = cookieHeader
+                    let rotatedCookie = nonEmpty(refreshed.sessionCookie) ?? cookie
+                    cookieHeader = rotatedCookie
+                    creds.sessionCookie = rotatedCookie
+                    if let currentAccess = creds.accessToken, isCookieString(currentAccess) {
+                        creds.accessToken = rotatedCookie
+                    }
                     creds.sessionID = refreshed.sessionID ?? creds.sessionID
                     if let idVal = refreshed.user.id?.value {
                         effectiveUID = String(idVal)
                     }
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    // Older NewAPI v0.x instances may not expose /api/user/auth/refresh; fall back to raw cookie
                 }
             }
 
@@ -167,6 +183,7 @@ enum NewAPIClient {
         var activeUserID = station.userID
 
         let statusInfo = await fetchSiteStatus(baseURL: baseURL, fallbackQuotaPerUnit: station.quotaPerUnit, session: session)
+        try Task.checkCancellation()
         let quotaPerUnit = statusInfo.quotaPerUnit
 
         // Ensure password-mode auth credentials exist (either accessToken for v1.0 or sessionCookie for v0.x)
@@ -200,15 +217,25 @@ enum NewAPIClient {
         var runtimeTokenOverride: String? = nil
         if station.authMethod == .accessToken,
            let cookie = resolvedAuth.cookie,
-           resolvedAuth.token == nil,
-           let refreshed = try? await performAuthRefresh(baseURL: baseURL, cookie: cookie, sessionID: creds.sessionID, session: session) {
-            runtimeTokenOverride = refreshed.accessToken
-            creds.sessionCookie = refreshed.sessionCookie ?? cookie
-            creds.sessionID = refreshed.sessionID ?? creds.sessionID
-            if let idVal = refreshed.user.id?.value {
-                activeUserID = String(idVal)
+           resolvedAuth.token == nil {
+            do {
+                let refreshed = try await performAuthRefresh(baseURL: baseURL, cookie: cookie, sessionID: creds.sessionID, session: session)
+                runtimeTokenOverride = refreshed.accessToken
+                let rotatedCookie = nonEmpty(refreshed.sessionCookie) ?? cookie
+                creds.sessionCookie = rotatedCookie
+                if let currentAccess = creds.accessToken, isCookieString(currentAccess) {
+                    creds.accessToken = rotatedCookie
+                }
+                creds.sessionID = refreshed.sessionID ?? creds.sessionID
+                if let idVal = refreshed.user.id?.value {
+                    activeUserID = String(idVal)
+                }
+                resolvedAuth = (rotatedCookie, runtimeTokenOverride)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                // Older NewAPI v0.x instances may not expose /api/user/auth/refresh; continue with cookie
             }
-            resolvedAuth = (creds.sessionCookie, runtimeTokenOverride)
         }
 
         // Fetch profile (supports NewAPI v1.0 `/api/user/auth/refresh` + password auto re-login on 401)
@@ -224,21 +251,37 @@ enum NewAPIClient {
         } catch RelayAPIError.unauthorized {
             if station.authMethod == .password {
                 // 1) Try NewAPI v1.0 refresh endpoint first using saved refresh cookie + X-Auth-Session
-                if let cookie = nonEmpty(creds.sessionCookie),
-                   let refreshed = try? await performAuthRefresh(baseURL: baseURL, cookie: cookie, sessionID: creds.sessionID, session: session) {
+                var refreshedOutcome: LoginOutcome? = nil
+                if let cookie = nonEmpty(creds.sessionCookie) {
+                    do {
+                        refreshedOutcome = try await performAuthRefresh(baseURL: baseURL, cookie: cookie, sessionID: creds.sessionID, session: session)
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        refreshedOutcome = nil
+                    }
+                }
+
+                if let refreshed = refreshedOutcome {
                     creds.accessToken = refreshed.accessToken ?? creds.accessToken
                     creds.sessionCookie = refreshed.sessionCookie ?? creds.sessionCookie
                     creds.sessionID = refreshed.sessionID ?? creds.sessionID
                     if let idVal = refreshed.user.id?.value {
                         activeUserID = String(idVal)
                     }
-                    user = (try? await fetchSelfUser(
-                        baseURL: baseURL,
-                        cookie: creds.sessionCookie,
-                        token: creds.accessToken,
-                        userID: activeUserID,
-                        session: session
-                    )) ?? refreshed.user
+                    do {
+                        user = try await fetchSelfUser(
+                            baseURL: baseURL,
+                            cookie: creds.sessionCookie,
+                            token: creds.accessToken,
+                            userID: activeUserID,
+                            session: session
+                        )
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        user = refreshed.user
+                    }
                 } else if let password = creds.password, !password.isEmpty, !station.accountIdentifier.isEmpty {
                     // 2) Full re-login with saved password
                     let outcome = try await performPasswordLogin(
@@ -255,13 +298,19 @@ enum NewAPIClient {
                     if let idVal = outcome.user.id?.value {
                         activeUserID = String(idVal)
                     }
-                    user = (try? await fetchSelfUser(
-                        baseURL: baseURL,
-                        cookie: creds.sessionCookie,
-                        token: creds.accessToken,
-                        userID: activeUserID,
-                        session: session
-                    )) ?? outcome.user
+                    do {
+                        user = try await fetchSelfUser(
+                            baseURL: baseURL,
+                            cookie: creds.sessionCookie,
+                            token: creds.accessToken,
+                            userID: activeUserID,
+                            session: session
+                        )
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        user = outcome.user
+                    }
                 } else {
                     throw RelayAPIError.unauthorized("登录会话已过期，请在站点编辑页重新登录")
                 }
@@ -305,8 +354,16 @@ enum NewAPIClient {
                 range: range,
                 session: session
             )
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
+            if Task.isCancelled {
+                throw CancellationError()
+            }
             if isAdminScope {
+                throw error
+            }
+            if case RelayAPIError.unauthorized = error {
                 throw error
             }
             dataSelfFailed = true
@@ -315,24 +372,33 @@ enum NewAPIClient {
         // Fallback to full paginated /api/log/self when /api/data/self fails OR returns empty (e.g. DATA_EXPORT_ENABLED=false)
         var exactStatQuotaOverride: Double? = nil
         if !isAdminScope && (dataSelfFailed || quotaRecords.isEmpty) {
-            if let logResult = try? await fetchLogsPaginatedFallback(
+            let logResult = try await fetchLogsPaginatedFallback(
                 baseURL: baseURL,
                 cookie: finalAuth.cookie,
                 token: finalAuth.token,
                 userID: activeUserID,
                 range: range,
                 session: session
-            ), !logResult.records.isEmpty {
+            )
+            if !logResult.records.isEmpty {
                 quotaRecords = logResult.records
                 if logResult.wasTruncated {
-                    exactStatQuotaOverride = try? await fetchLogSelfStatQuota(
-                        baseURL: baseURL,
-                        cookie: finalAuth.cookie,
-                        token: finalAuth.token,
-                        userID: activeUserID,
-                        range: range,
-                        session: session
-                    )
+                    do {
+                        exactStatQuotaOverride = try await fetchLogSelfStatQuota(
+                            baseURL: baseURL,
+                            cookie: finalAuth.cookie,
+                            token: finalAuth.token,
+                            userID: activeUserID,
+                            range: range,
+                            session: session
+                        )
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        if case RelayAPIError.unauthorized = error {
+                            throw error
+                        }
+                    }
                 }
             }
         }
@@ -504,7 +570,12 @@ enum NewAPIClient {
         }
         let qpu = (dto.quotaPerUnit?.value ?? 0) > 0 ? (dto.quotaPerUnit?.value ?? fallbackQuotaPerUnit) : fallbackQuotaPerUnit
         let rawMaxDays = Int(dto.logMaxRangeDays?.value ?? 28)
-        let safeMaxDays = rawMaxDays > 1 ? min(rawMaxDays - 1, 360) : 28
+        let safeMaxDays: Int
+        if rawMaxDays >= 1 {
+            safeMaxDays = rawMaxDays == 1 ? 1 : min(rawMaxDays - 1, 360)
+        } else {
+            safeMaxDays = 28
+        }
         return SiteStatusInfo(
             quotaPerUnit: qpu,
             maxRangeDays: safeMaxDays,
@@ -677,6 +748,7 @@ enum NewAPIClient {
         var combined: [NewAPIQuotaDataDTO] = []
         var cursor = startSec
         while cursor <= endSec {
+            try Task.checkCancellation()
             let chunkEnd = min(endSec, cursor + maxChunkSeconds - 1)
             let chunk = try await fetchQuotaDataSingle(
                 baseURL: baseURL,
@@ -723,6 +795,12 @@ enum NewAPIClient {
         return envelope.data ?? []
     }
 
+    private struct LogPageResult {
+        let items: [NewAPILogItemDTO]
+        let total: Int64?
+        let hasMore: Bool
+    }
+
     private static func fetchLogsPaginatedFallback(
         baseURL: String,
         cookie: String?,
@@ -731,6 +809,7 @@ enum NewAPIClient {
         range: DateRangeSelection,
         session: URLSession
     ) async throws -> (records: [NewAPIQuotaDataDTO], wasTruncated: Bool) {
+        try Task.checkCancellation()
         let interval = range.resolvedInterval
         let startSec = Int64(interval.start.timeIntervalSince1970)
         let endSec = Int64(interval.end.timeIntervalSince1970)
@@ -750,46 +829,76 @@ enum NewAPIClient {
         )
 
         var allItems = firstPage.items
-        let total = firstPage.total
-        let totalPages = max(1, Int(ceil(Double(total) / Double(pageSize))))
-        let targetPages = min(totalPages, maxPages)
-        let wasTruncated = totalPages > maxPages
+        var wasTruncated = false
 
-        if targetPages > 1 {
-            // Fetch remaining pages in gentle 2-way paced batches with cancellation support
+        if let total = firstPage.total {
+            let totalPages = max(1, Int(ceil(Double(total) / Double(pageSize))))
+            let targetPages = min(totalPages, maxPages)
+            wasTruncated = totalPages > maxPages
+
+            if targetPages > 1 {
+                // Fetch remaining pages in gentle 2-way paced batches with cancellation and error propagation
+                var pageCursor = 2
+                while pageCursor <= targetPages {
+                    try Task.checkCancellation()
+                    try await Task.sleep(nanoseconds: 120_000_000)
+                    let batchEnd = min(targetPages, pageCursor + 1)
+                    let pages = Array(pageCursor...batchEnd)
+                    let batchItems: [[NewAPILogItemDTO]] = try await withThrowingTaskGroup(of: [NewAPILogItemDTO].self) { group in
+                        for p in pages {
+                            group.addTask {
+                                try Task.checkCancellation()
+                                let res = try await fetchSingleLogPage(
+                                    baseURL: baseURL,
+                                    cookie: cookie,
+                                    token: token,
+                                    userID: userID,
+                                    page: p,
+                                    pageSize: pageSize,
+                                    startTimestamp: startSec,
+                                    endTimestamp: endSec,
+                                    session: session
+                                )
+                                return res.items
+                            }
+                        }
+                        var collected: [[NewAPILogItemDTO]] = []
+                        for try await list in group {
+                            collected.append(list)
+                        }
+                        return collected
+                    }
+                    for list in batchItems {
+                        allItems.append(contentsOf: list)
+                    }
+                    pageCursor = batchEnd + 1
+                }
+            }
+        } else {
+            // Flat array / unknown-total pagination: continue while pages remain full
             var pageCursor = 2
-            while pageCursor <= targetPages {
+            var hasMore = firstPage.hasMore
+            while hasMore {
+                if pageCursor > maxPages {
+                    wasTruncated = true
+                    break
+                }
                 try Task.checkCancellation()
                 try await Task.sleep(nanoseconds: 120_000_000)
-                let batchEnd = min(targetPages, pageCursor + 1)
-                let pages = Array(pageCursor...batchEnd)
-                let batchItems: [[NewAPILogItemDTO]] = await withTaskGroup(of: [NewAPILogItemDTO].self) { group in
-                    for p in pages {
-                        group.addTask {
-                            let res = try? await fetchSingleLogPage(
-                                baseURL: baseURL,
-                                cookie: cookie,
-                                token: token,
-                                userID: userID,
-                                page: p,
-                                pageSize: pageSize,
-                                startTimestamp: startSec,
-                                endTimestamp: endSec,
-                                session: session
-                            )
-                            return res?.items ?? []
-                        }
-                    }
-                    var collected: [[NewAPILogItemDTO]] = []
-                    for await list in group {
-                        collected.append(list)
-                    }
-                    return collected
-                }
-                for list in batchItems {
-                    allItems.append(contentsOf: list)
-                }
-                pageCursor = batchEnd + 1
+                let pageRes = try await fetchSingleLogPage(
+                    baseURL: baseURL,
+                    cookie: cookie,
+                    token: token,
+                    userID: userID,
+                    page: pageCursor,
+                    pageSize: pageSize,
+                    startTimestamp: startSec,
+                    endTimestamp: endSec,
+                    session: session
+                )
+                allItems.append(contentsOf: pageRes.items)
+                hasMore = pageRes.hasMore && !pageRes.items.isEmpty
+                pageCursor += 1
             }
         }
 
@@ -821,7 +930,7 @@ enum NewAPIClient {
         startTimestamp: Int64,
         endTimestamp: Int64,
         session: URLSession
-    ) async throws -> (items: [NewAPILogItemDTO], total: Int64) {
+    ) async throws -> LogPageResult {
         var comps = URLComponents(string: "\(baseURL)/api/log/self")
         comps?.queryItems = [
             URLQueryItem(name: "p", value: String(page)),
@@ -836,16 +945,26 @@ enum NewAPIClient {
         applyAuthHeaders(to: &request, baseURL: baseURL, cookie: cookie, token: token, userID: userID)
 
         let (data, httpResp) = try await execute(request, session: session)
-        if let paged = try? decodeEnvelope(NewAPIEnvelope<NewAPILogPageDTO>.self, from: data, statusCode: httpResp.statusCode),
-           let pageData = paged.data {
+        do {
+            let paged = try decodeEnvelope(NewAPIEnvelope<NewAPILogPageDTO>.self, from: data, statusCode: httpResp.statusCode)
+            guard paged.isSuccess else {
+                throw RelayAPIError.serverError(nonEmpty(paged.message) ?? "获取日志数据失败")
+            }
+            guard let pageData = paged.data else {
+                return LogPageResult(items: [], total: 0, hasMore: false)
+            }
             let items = pageData.items ?? []
-            return (items, pageData.total?.value ?? Int64(items.count))
+            let total = pageData.total?.value
+            let hasMore = total.map { Int64(page * pageSize) < $0 && !items.isEmpty } ?? (items.count >= pageSize)
+            return LogPageResult(items: items, total: total, hasMore: hasMore)
+        } catch RelayAPIError.decodingError {
+            let direct = try decodeEnvelope(NewAPIEnvelope<[NewAPILogItemDTO]>.self, from: data, statusCode: httpResp.statusCode)
+            guard direct.isSuccess else {
+                throw RelayAPIError.serverError(nonEmpty(direct.message) ?? "获取日志数据失败")
+            }
+            let directItems = direct.data ?? []
+            return LogPageResult(items: directItems, total: nil, hasMore: directItems.count >= pageSize)
         }
-        if let direct = try? decodeEnvelope(NewAPIEnvelope<[NewAPILogItemDTO]>.self, from: data, statusCode: httpResp.statusCode),
-           let directItems = direct.data {
-            return (directItems, Int64(directItems.count))
-        }
-        return ([], 0)
     }
 
     private static func fetchLogSelfStatQuota(
@@ -929,17 +1048,24 @@ enum NewAPIClient {
 
     // MARK: - Auth, Crypto & HTTP Helpers
 
+    private static func isCookieString(_ raw: String) -> Bool {
+        let cleaned = stripBearerPrefix(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return false }
+        return cleaned.contains("=") && !cleaned.lowercased().hasPrefix("sk-") && !cleaned.hasPrefix("eyJ")
+    }
+
     private static func resolveAuthPair(method: AuthMethod, creds: StationSecretCredentials) -> (cookie: String?, token: String?) {
         switch method {
         case .password:
             // NewAPI v1.0 uses Bearer access_token + Cookie; v0.x uses Cookie
             return (nonEmpty(creds.sessionCookie), nonEmpty(creds.accessToken))
         case .accessToken:
-            guard let raw = nonEmpty(creds.accessToken) else { return (nil, nil) }
+            guard let raw = nonEmpty(creds.accessToken) else {
+                return (nonEmpty(creds.sessionCookie), nil)
+            }
             let cleaned = stripBearerPrefix(raw)
-            let looksLikeCookie = cleaned.contains("=") && !cleaned.lowercased().hasPrefix("sk-") && !cleaned.hasPrefix("eyJ")
-            if looksLikeCookie {
-                return (cleaned, nil)
+            if isCookieString(cleaned) {
+                return (nonEmpty(creds.sessionCookie) ?? cleaned, nil)
             }
             return (nil, cleaned)
         }
@@ -1062,12 +1188,17 @@ enum NewAPIClient {
     }
 
     private static func execute(_ request: URLRequest, session: URLSession) async throws -> (Data, HTTPURLResponse) {
+        try Task.checkCancellation()
         do {
             let (data, response) = try await session.data(for: request)
             guard let httpResp = response as? HTTPURLResponse else {
                 throw RelayAPIError.networkError("无效的服务器响应")
             }
             return (data, httpResp)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let urlError as URLError where urlError.code == .cancelled {
+            throw CancellationError()
         } catch let error as RelayAPIError {
             throw error
         } catch {

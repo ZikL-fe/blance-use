@@ -7,16 +7,18 @@ struct FlexibleDouble: Decodable {
     let value: Double
 
     init(_ value: Double = 0) {
-        self.value = value
+        self.value = value.isFinite ? value : 0
     }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.singleValueContainer()
-        if let d = try? container.decode(Double.self) {
+        if let d = try? container.decode(Double.self), d.isFinite {
             self.value = d
         } else if let i = try? container.decode(Int64.self) {
             self.value = Double(i)
-        } else if let s = try? container.decode(String.self), let d = Double(s) {
+        } else if let s = try? container.decode(String.self),
+                  let d = Double(s.trimmingCharacters(in: .whitespacesAndNewlines)),
+                  d.isFinite {
             self.value = d
         } else {
             self.value = 0
@@ -36,12 +38,56 @@ struct FlexibleInt64: Decodable {
         let container = try decoder.singleValueContainer()
         if let i = try? container.decode(Int64.self) {
             self.value = i
-        } else if let d = try? container.decode(Double.self) {
-            self.value = Int64(d)
-        } else if let s = try? container.decode(String.self), let i = Int64(s) {
+        } else if let d = try? container.decode(Double.self), let i = Self.safeInt64(from: d) {
             self.value = i
+        } else if let s = try? container.decode(String.self) {
+            let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let i = Int64(trimmed) {
+                self.value = i
+            } else if let d = Double(trimmed), let i = Self.safeInt64(from: d) {
+                self.value = i
+            } else {
+                self.value = 0
+            }
         } else {
             self.value = 0
+        }
+    }
+
+    private static func safeInt64(from d: Double) -> Int64? {
+        // Double(Int64.max) rounds up to 2^63 (9223372036854775808.0), so require strict `<`
+        guard d.isFinite, d >= Double(Int64.min), d < Double(Int64.max) else {
+            return nil
+        }
+        return Int64(d)
+    }
+}
+
+/// Decodes Bool even if server returns Int or String boolean
+struct FlexibleBool: Decodable {
+    let value: Bool
+
+    init(_ value: Bool = false) {
+        self.value = value
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        if let b = try? container.decode(Bool.self) {
+            self.value = b
+        } else if let i = try? container.decode(Int64.self) {
+            self.value = i != 0
+        } else if let s = try? container.decode(String.self) {
+            switch s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            case "true", "1", "yes":
+                self.value = true
+            case "false", "0", "no":
+                self.value = false
+            default:
+                self.value = false
+            }
+        } else {
+            self.value = false
         }
     }
 }
@@ -105,7 +151,7 @@ struct Sub2APITrendResponse: Decodable {
 }
 
 struct Sub2APITrendPoint: Decodable {
-    let date: String
+    let date: String?
     let requests: FlexibleInt64?
     let inputTokens: FlexibleInt64?
     let outputTokens: FlexibleInt64?
@@ -138,7 +184,7 @@ struct Sub2APIModelsResponse: Decodable {
 }
 
 struct Sub2APIModelStatDTO: Decodable {
-    let model: String
+    let model: String?
     let requests: FlexibleInt64?
     let inputTokens: FlexibleInt64?
     let outputTokens: FlexibleInt64?
@@ -373,6 +419,17 @@ struct NewAPITokenUsageDTO: Decodable {
     let code: Bool?
     let message: String?
     let data: NewAPITokenUsageData?
+
+    enum CodingKeys: String, CodingKey {
+        case code, message, data
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.code = try container.decodeIfPresent(FlexibleBool.self, forKey: .code)?.value
+        self.message = try container.decodeIfPresent(String.self, forKey: .message)
+        self.data = try container.decodeIfPresent(NewAPITokenUsageData.self, forKey: .data)
+    }
 }
 
 struct NewAPITokenUsageData: Decodable {

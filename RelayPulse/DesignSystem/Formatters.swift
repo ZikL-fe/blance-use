@@ -1,71 +1,88 @@
 import Foundation
 
 enum DateFormatters {
-    static let apiDay: DateFormatter = {
+    private static func cachedDateFormatter(
+        key: String,
+        format: String,
+        localeIdentifier: String = "en_US_POSIX",
+        timeZone: TimeZone = .current
+    ) -> DateFormatter {
+        let dict = Thread.current.threadDictionary
+        let fullKey = "RelayPulse.df.\(key)"
+        if let existing = dict[fullKey] as? DateFormatter {
+            if existing.timeZone != timeZone {
+                existing.timeZone = timeZone
+            }
+            return existing
+        }
         let df = DateFormatter()
-        df.dateFormat = "yyyy-MM-dd"
-        df.locale = Locale(identifier: "en_US_POSIX")
-        df.timeZone = .current
+        df.dateFormat = format
+        df.locale = Locale(identifier: localeIdentifier)
+        df.timeZone = timeZone
+        dict[fullKey] = df
         return df
-    }()
+    }
 
-    static let apiHour: DateFormatter = {
-        let df = DateFormatter()
-        df.dateFormat = "yyyy-MM-dd HH:00"
-        df.locale = Locale(identifier: "en_US_POSIX")
-        df.timeZone = .current
-        return df
-    }()
+    private static func cachedISO8601Formatter(key: String, fractionalSeconds: Bool) -> ISO8601DateFormatter {
+        let dict = Thread.current.threadDictionary
+        let fullKey = "RelayPulse.iso.\(key)"
+        if let existing = dict[fullKey] as? ISO8601DateFormatter {
+            return existing
+        }
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = fractionalSeconds
+            ? [.withInternetDateTime, .withFractionalSeconds]
+            : [.withInternetDateTime]
+        dict[fullKey] = iso
+        return iso
+    }
 
-    static let monthDay: DateFormatter = {
-        let df = DateFormatter()
-        df.dateFormat = "MM/dd"
-        df.locale = Locale(identifier: "zh_CN")
-        return df
-    }()
+    static var apiDay: DateFormatter {
+        cachedDateFormatter(key: "apiDay", format: "yyyy-MM-dd")
+    }
 
-    static let hourLabel: DateFormatter = {
-        let df = DateFormatter()
-        df.dateFormat = "HH:00"
-        df.locale = Locale(identifier: "en_US_POSIX")
-        return df
-    }()
+    static var apiHour: DateFormatter {
+        cachedDateFormatter(key: "apiHour", format: "yyyy-MM-dd HH:00")
+    }
 
-    static let fullDate: DateFormatter = {
-        let df = DateFormatter()
-        df.dateFormat = "yyyy年MM月dd日"
-        df.locale = Locale(identifier: "zh_CN")
-        return df
-    }()
+    static var monthDay: DateFormatter {
+        cachedDateFormatter(key: "monthDay", format: "MM/dd", localeIdentifier: "zh_CN")
+    }
 
-    static let shortTime: DateFormatter = {
-        let df = DateFormatter()
-        df.dateFormat = "HH:mm:ss"
-        df.locale = Locale(identifier: "en_US_POSIX")
-        return df
-    }()
+    static var hourLabel: DateFormatter {
+        cachedDateFormatter(key: "hourLabel", format: "HH:00")
+    }
+
+    static var fullDate: DateFormatter {
+        cachedDateFormatter(key: "fullDate", format: "yyyy年MM月dd日", localeIdentifier: "zh_CN")
+    }
+
+    static var shortTime: DateFormatter {
+        cachedDateFormatter(key: "shortTime", format: "HH:mm:ss")
+    }
+
+    private static let trendFormats = [
+        "yyyy-MM-dd",
+        "yyyy-MM-dd HH:mm",
+        "yyyy-MM-dd HH:mm:ss",
+        "yyyy-MM-dd'T'HH:mm:ssZ",
+        "yyyy-MM-dd'T'HH:mm:ss.SSSZ",
+        "yyyy-MM-dd'T'HH:mm:ss"
+    ]
 
     static func parseTrendDate(_ raw: String) -> Date? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        let formats = [
-            "yyyy-MM-dd",
-            "yyyy-MM-dd HH:mm",
-            "yyyy-MM-dd HH:mm:ss",
-            "yyyy-MM-dd'T'HH:mm:ssZ",
-            "yyyy-MM-dd'T'HH:mm:ss.SSSZ",
-            "yyyy-MM-dd'T'HH:mm:ss"
-        ]
-        for format in formats {
-            let df = DateFormatter()
-            df.dateFormat = format
-            df.locale = Locale(identifier: "en_US_POSIX")
-            df.timeZone = .current
+        guard !trimmed.isEmpty else { return nil }
+        for format in trendFormats {
+            let df = cachedDateFormatter(key: "trend.\(format)", format: format)
             if let date = df.date(from: trimmed) {
                 return date
             }
         }
-        let iso = ISO8601DateFormatter()
-        return iso.date(from: trimmed)
+        if let date = cachedISO8601Formatter(key: "fractional", fractionalSeconds: true).date(from: trimmed) {
+            return date
+        }
+        return cachedISO8601Formatter(key: "standard", fractionalSeconds: false).date(from: trimmed)
     }
 }
 
