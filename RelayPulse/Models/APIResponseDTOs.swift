@@ -232,6 +232,52 @@ struct Sub2APIDashboardStatsDTO: Decodable {
         case todayCost = "today_cost"
         case todayActualCost = "today_actual_cost"
     }
+
+    var effectiveTotalCostUSD: Double? {
+        if let actual = totalActualCost?.value, actual > 0 {
+            return actual
+        }
+        return totalCost?.value ?? totalActualCost?.value
+    }
+}
+
+struct Sub2APIV1UsagePeriodStatsDTO: Decodable {
+    let requests: FlexibleInt64?
+    let inputTokens: FlexibleInt64?
+    let outputTokens: FlexibleInt64?
+    let cacheCreationTokens: FlexibleInt64?
+    let cacheReadTokens: FlexibleInt64?
+    let totalTokens: FlexibleInt64?
+    let cost: FlexibleDouble?
+    let actualCost: FlexibleDouble?
+
+    enum CodingKeys: String, CodingKey {
+        case requests, cost
+        case inputTokens = "input_tokens"
+        case outputTokens = "output_tokens"
+        case cacheCreationTokens = "cache_creation_tokens"
+        case cacheReadTokens = "cache_read_tokens"
+        case totalTokens = "total_tokens"
+        case actualCost = "actual_cost"
+    }
+
+    var effectiveCostUSD: Double? {
+        if let actual = actualCost?.value, actual > 0 {
+            return actual
+        }
+        return cost?.value ?? actualCost?.value
+    }
+}
+
+struct Sub2APIV1UsageSummaryDTO: Decodable {
+    let today: Sub2APIV1UsagePeriodStatsDTO?
+    let total: Sub2APIV1UsagePeriodStatsDTO?
+}
+
+struct Sub2APIV1UsageQuotaDTO: Decodable {
+    let limit: FlexibleDouble?
+    let used: FlexibleDouble?
+    let remaining: FlexibleDouble?
 }
 
 /// Fallback `/v1/usage` payload for Sub2API API Key mode
@@ -245,6 +291,8 @@ struct Sub2APIV1UsageResponse: Decodable {
     let totalRequests: FlexibleInt64?
     let totalTokens: FlexibleInt64?
     let modelStats: [Sub2APIModelStatDTO]?
+    let usage: Sub2APIV1UsageSummaryDTO?
+    let quota: Sub2APIV1UsageQuotaDTO?
 
     enum CodingKeys: String, CodingKey {
         case isActive = "is_active"
@@ -255,6 +303,23 @@ struct Sub2APIV1UsageResponse: Decodable {
         case totalRequests = "total_requests"
         case totalTokens = "total_tokens"
         case modelStats = "model_stats"
+        case usage, quota
+    }
+
+    var effectiveBalanceUSD: Double? {
+        balance?.value ?? remaining?.value ?? quota?.remaining?.value
+    }
+
+    var effectiveLifetimeUsedUSD: Double? {
+        usage?.total?.effectiveCostUSD ?? totalUsed?.value ?? quota?.used?.value ?? totalCost?.value
+    }
+
+    var effectiveTodayCostUSD: Double? {
+        usage?.today?.effectiveCostUSD ?? todayCost?.value
+    }
+
+    var effectiveTotalCostUSD: Double? {
+        usage?.total?.effectiveCostUSD ?? totalCost?.value ?? totalUsed?.value ?? quota?.used?.value
     }
 }
 

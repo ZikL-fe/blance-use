@@ -29,11 +29,23 @@ enum Sub2APIClient {
             }
             let user = loginData.user
             let label = nonEmpty(user?.username) ?? nonEmpty(user?.email) ?? email
+            let stats: Sub2APIDashboardStatsDTO?
+            if let accessToken = loginData.accessToken, !accessToken.isEmpty {
+                stats = await fetchDashboardStats(
+                    baseURL: station.normalizedBaseURL,
+                    token: accessToken,
+                    cookie: creds.sessionCookie,
+                    adminScope: station.usageScope == .siteWideAdmin,
+                    session: session
+                )
+            } else {
+                stats = nil
+            }
             return StationConnectionResult(
                 accountLabel: label,
                 detectedUserID: user?.id.map { String($0.value) },
                 balanceUSD: user?.balance?.value,
-                lifetimeUsedUSD: nil,
+                lifetimeUsedUSD: stats?.effectiveTotalCostUSD,
                 detectedQuotaPerUnit: nil,
                 updatedCredentials: creds
             )
@@ -51,12 +63,19 @@ enum Sub2APIClient {
                     cookie: creds.sessionCookie,
                     session: session
                 )
+                let stats = await fetchDashboardStats(
+                    baseURL: station.normalizedBaseURL,
+                    token: token,
+                    cookie: creds.sessionCookie,
+                    adminScope: station.usageScope == .siteWideAdmin,
+                    session: session
+                )
                 let label = nonEmpty(user.username) ?? nonEmpty(user.email) ?? "Token 用户"
                 return StationConnectionResult(
                     accountLabel: label,
                     detectedUserID: user.id.map { String($0.value) },
                     balanceUSD: user.balance?.value,
-                    lifetimeUsedUSD: nil,
+                    lifetimeUsedUSD: stats?.effectiveTotalCostUSD,
                     detectedQuotaPerUnit: nil,
                     updatedCredentials: creds
                 )
@@ -71,8 +90,8 @@ enum Sub2APIClient {
                     return StationConnectionResult(
                         accountLabel: "API Key (\(token.prefix(10))...)",
                         detectedUserID: nil,
-                        balanceUSD: v1Usage.balance?.value ?? v1Usage.remaining?.value,
-                        lifetimeUsedUSD: v1Usage.totalUsed?.value,
+                        balanceUSD: v1Usage.effectiveBalanceUSD,
+                        lifetimeUsedUSD: v1Usage.effectiveLifetimeUsedUSD,
                         detectedQuotaPerUnit: nil,
                         updatedCredentials: creds
                     )
@@ -236,10 +255,18 @@ enum Sub2APIClient {
             adminScope: isAdminScope,
             session: session
         )
+        async let statsTask = fetchDashboardStats(
+            baseURL: baseURL,
+            token: token,
+            cookie: cookie,
+            adminScope: isAdminScope,
+            session: session
+        )
 
         let profile = try await profileTask
         let trendPointsRaw = try await trendTask
         let modelsRaw = try await modelsTask
+        let stats = await statsTask
 
         let cal = Calendar.current
         let parsedPoints: [UsageBucketPoint] = trendPointsRaw.compactMap { pt in
@@ -316,7 +343,7 @@ enum Sub2APIClient {
             stationID: station.id,
             accountLabel: label.isEmpty ? station.name : label,
             balanceUSD: profile.balance?.value,
-            lifetimeUsedUSD: nil,
+            lifetimeUsedUSD: stats?.effectiveTotalCostUSD,
             periodCostUSD: totalCostUSD,
             periodConvertedCost: station.convertToDisplayCurrency(totalCostUSD),
             periodRequests: totalRequests,
@@ -496,6 +523,38 @@ enum Sub2APIClient {
         return envelope.data?.models ?? []
     }
 
+    /// Fetches all-time dashboard stats; returns `nil` on any failure so dashboard refresh never breaks if unsupported.
+    private static func fetchDashboardStats(
+        baseURL: String,
+        token: String,
+        cookie: String? = nil,
+        adminScope: Bool,
+        session: URLSession
+    ) async -> Sub2APIDashboardStatsDTO? {
+        let path = adminScope ? "/api/v1/admin/dashboard/stats" : "/api/v1/usage/dashboard/stats"
+        guard let url = URL(string: "\(baseURL)\(path)") else {
+            return nil
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let cookie = nonEmpty(cookie) {
+            request.setValue(cookie, forHTTPHeaderField: "Cookie")
+        }
+
+        do {
+            let (data, httpResp) = try await execute(request, session: session)
+            let envelope = try decodeEnvelope(Sub2APIEnvelope<Sub2APIDashboardStatsDTO>.self, from: data, statusCode: httpResp.statusCode)
+            guard envelope.isSuccess else {
+                return nil
+            }
+            return envelope.data
+        } catch {
+            return nil
+        }
+    }
+
     private static func fetchV1UsageFallback(
         baseURL: String,
         apiKey: String,
@@ -533,8 +592,14 @@ enum Sub2APIClient {
         let isTodayRange = range.preset == .today
             || (range.isSingleDay && Calendar.current.isDateInToday(range.resolvedInterval.start))
         let costUSD = isTodayRange
-            ? (usage.todayCost?.value ?? usage.totalCost?.value ?? 0)
-            : (usage.totalCost?.value ?? usage.totalUsed?.value ?? 0)
+            ? (usage.effectiveTodayCostUSD ?? usage.effectiveTotalCostUSD ?? 0)
+            : (usage.effectiveTotalCostUSD ?? 0)
+        let periodStats = isTodayRange ? (usage.usage?.today ?? usage.usage?.total) : usage.usage?.total
+        let periodRequests = periodStats?.requests?.value ?? usage.totalRequests?.value ?? 0
+        let periodInput = periodStats?.inputTokens?.value ?? 0
+        let periodOutput = periodStats?.outputTokens?.value ?? 0
+        let periodCache = (periodStats?.cacheCreationTokens?.value ?? 0) + (periodStats?.cacheReadTokens?.value ?? 0)
+        let periodTokens = periodStats?.totalTokens?.value ?? usage.totalTokens?.value ?? (periodInput + periodOutput + periodCache)
         let models = (usage.modelStats ?? []).map { m in
             let mCost = m.effectiveCostUSD
             return ModelUsageStat(
@@ -552,15 +617,15 @@ enum Sub2APIClient {
         return StationUsageSnapshot(
             stationID: station.id,
             accountLabel: "API Key 模式",
-            balanceUSD: usage.balance?.value ?? usage.remaining?.value,
-            lifetimeUsedUSD: usage.totalUsed?.value,
+            balanceUSD: usage.effectiveBalanceUSD,
+            lifetimeUsedUSD: usage.effectiveLifetimeUsedUSD,
             periodCostUSD: costUSD,
             periodConvertedCost: station.convertToDisplayCurrency(costUSD),
-            periodRequests: usage.totalRequests?.value ?? 0,
-            periodTokens: usage.totalTokens?.value ?? 0,
-            periodInputTokens: 0,
-            periodOutputTokens: 0,
-            periodCacheTokens: 0,
+            periodRequests: periodRequests,
+            periodTokens: periodTokens,
+            periodInputTokens: periodInput,
+            periodOutputTokens: periodOutput,
+            periodCacheTokens: periodCache,
             dailyPoints: filled,
             modelStats: models,
             updatedAt: Date(),
