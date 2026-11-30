@@ -3,10 +3,34 @@ import Security
 
 enum KeychainStore {
     private static let service = "com.relaypulse.app.credentials"
+    private static let s3CredentialsAccount = "s3.backup.credentials"
 
     static func save(_ credentials: StationSecretCredentials, for stationID: UUID) {
-        guard let data = try? JSONEncoder().encode(credentials) else { return }
-        let account = accountKey(for: stationID)
+        saveCodable(credentials, forAccount: accountKey(for: stationID))
+    }
+
+    static func load(for stationID: UUID) -> StationSecretCredentials {
+        loadCodable(StationSecretCredentials.self, forAccount: accountKey(for: stationID)) ?? StationSecretCredentials()
+    }
+
+    static func delete(for stationID: UUID) {
+        deleteAccount(accountKey(for: stationID))
+    }
+
+    static func saveS3Credentials(_ credentials: S3Credentials) {
+        saveCodable(credentials, forAccount: s3CredentialsAccount)
+    }
+
+    static func loadS3Credentials() -> S3Credentials {
+        loadCodable(S3Credentials.self, forAccount: s3CredentialsAccount) ?? S3Credentials()
+    }
+
+    static func deleteS3Credentials() {
+        deleteAccount(s3CredentialsAccount)
+    }
+
+    private static func saveCodable<T: Encodable>(_ value: T, forAccount account: String) {
+        guard let data = try? JSONEncoder().encode(value) else { return }
 
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
@@ -28,11 +52,11 @@ enum KeychainStore {
         }
     }
 
-    static func load(for stationID: UUID) -> StationSecretCredentials {
+    private static func loadCodable<T: Decodable>(_ type: T.Type, forAccount account: String) -> T? {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
-            kSecAttrAccount as String: accountKey(for: stationID),
+            kSecAttrAccount as String: account,
             kSecReturnData as String: true,
             kSecMatchLimit as String: kSecMatchLimitOne
         ]
@@ -41,17 +65,17 @@ enum KeychainStore {
         let status = SecItemCopyMatching(query as CFDictionary, &result)
         guard status == errSecSuccess,
               let data = result as? Data,
-              let decoded = try? JSONDecoder().decode(StationSecretCredentials.self, from: data) else {
-            return StationSecretCredentials()
+              let decoded = try? JSONDecoder().decode(T.self, from: data) else {
+            return nil
         }
         return decoded
     }
 
-    static func delete(for stationID: UUID) {
+    private static func deleteAccount(_ account: String) {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
-            kSecAttrAccount as String: accountKey(for: stationID)
+            kSecAttrAccount as String: account
         ]
         SecItemDelete(query as CFDictionary)
     }

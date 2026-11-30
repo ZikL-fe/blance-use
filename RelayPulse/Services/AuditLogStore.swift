@@ -211,6 +211,21 @@ final class AuditLogStore {
         saveEntriesToDiskNow(force: true)
     }
 
+    func applyBackupRestore(config: AuditLogConfig?, entries: [AuditLogEntry]?) {
+        if let config {
+            self.config = config
+        }
+        if let entries {
+            didClearBeforeLoad = true
+            saveWorkItem?.cancel()
+            saveWorkItem = nil
+            let sorted = entries.sorted { $0.timestamp > $1.timestamp }
+            self.entries = sorted.count > maxStoredEntries ? Array(sorted.prefix(maxStoredEntries)) : sorted
+            didMutateEntries()
+            saveEntriesToDiskNow(force: true)
+        }
+    }
+
     func exportPlainText() -> String {
         Self.formatPlainText(entries: entries, config: config)
     }

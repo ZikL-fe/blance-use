@@ -388,6 +388,61 @@ final class StationStore {
         }
     }
 
+    // MARK: - Backup Restore
+
+    @MainActor
+    func applyBackupRestore(
+        stations restoredStations: [RelayStation],
+        credentials: [String: StationSecretCredentials]?,
+        displayCurrency: DisplayCurrency,
+        defaultExchangeRate: Double,
+        isDemoMode: Bool
+    ) -> Int {
+        activeRefreshTask?.cancel()
+        activeRefreshTask = nil
+        refreshGeneration += 1
+        isRefreshingAll = false
+        refreshingStationIDs.removeAll()
+        lastUpdatedAt = nil
+
+        var restoredCredentialsCount = 0
+        if let credentials {
+            for oldStation in stations {
+                KeychainStore.delete(for: oldStation.id)
+            }
+            for (uuidString, creds) in credentials {
+                guard let stationID = UUID(uuidString: uuidString) else { continue }
+                KeychainStore.save(creds, for: stationID)
+                restoredCredentialsCount += 1
+            }
+        }
+
+        self.displayCurrency = displayCurrency
+        self.defaultExchangeRate = defaultExchangeRate > 0 ? defaultExchangeRate : 7.2
+        self.isDemoMode = isDemoMode
+        self.stations = restoredStations
+
+        rangeSnapshotCache.removeAll()
+        lastHealthySnapshots.removeAll()
+        snapshots.removeAll()
+        fallbackNoticeBanner = nil
+        UserDefaults.standard.removeObject(forKey: Keys.cachedSnapshots)
+        UserDefaults.standard.removeObject(forKey: Keys.cachedSnapshotsRangeKey)
+
+        if isDemoMode {
+            generateDemoSnapshots()
+            lastUpdatedAt = Date()
+        } else if !stations.filter(\.isEnabled).isEmpty {
+            let gen = refreshGeneration
+            let range = selectedRange
+            activeRefreshTask = Task { [weak self] in
+                await self?.refreshAll(generation: gen, targetRange: range)
+            }
+        }
+
+        return restoredCredentialsCount
+    }
+
     // MARK: - Refreshing
 
     private func rangeCacheKey(for range: DateRangeSelection) -> String {

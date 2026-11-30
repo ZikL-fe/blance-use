@@ -129,6 +129,33 @@ final class ProfitLedgerStore {
         flushLedgerSave()
     }
 
+    func applyBackupRestore(
+        records: [DailyProfitRecord],
+        fixedCostItems: [FixedCostItem],
+        scheduleConfig: AutoSettlementConfig,
+        lastAutoSettledDateKey: String?
+    ) {
+        saveDebounceTask?.cancel()
+        saveDebounceTask = nil
+        for task in activeSettleTasks.values {
+            task.cancel()
+        }
+        activeSettleTasks.removeAll()
+        activeBackfillTask?.cancel()
+        activeBackfillTask = nil
+        activeSettlementBarrier?.cancel()
+        activeSettlementBarrier = nil
+        isSettling = false
+        settlingProgressText = nil
+
+        self.fixedCostItems = fixedCostItems
+        self.scheduleConfig = scheduleConfig
+        self.lastAutoSettledDateKey = lastAutoSettledDateKey
+        self.records = records.sorted { $0.dateKey > $1.dateKey }
+        hasPendingDiskSave = true
+        flushLedgerSave()
+    }
+
     // MARK: - Daily Settlement Engine
 
     @discardableResult
@@ -258,6 +285,15 @@ final class ProfitLedgerStore {
                 collected.append(item)
             }
             return collected
+        }
+
+        if Task.isCancelled {
+            return makeFallbackSettlementRecord(
+                dayStart: dayStart,
+                dateKey: dateKey,
+                currency: stationStore.displayCurrency,
+                trigger: trigger
+            )
         }
 
         let resultMap = Dictionary(uniqueKeysWithValues: results.map { ($0.0.id, $0.1) })
@@ -617,6 +653,8 @@ final class ProfitLedgerStore {
             }
             return collected
         }
+
+        if Task.isCancelled { return 0 }
 
         // Pre-index each station's dailyPoints by "yyyy-MM-dd"
         var stationDayLookup: [UUID: [String: (costRaw: Double, requests: Int64, tokens: Int64)]] = [:]

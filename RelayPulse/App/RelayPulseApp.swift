@@ -6,6 +6,7 @@ struct RelayPulseApp: App {
     @State private var store = StationStore()
     @State private var ledger = ProfitLedgerStore()
     @State private var auditStore = AuditLogStore.shared
+    @State private var s3BackupStore = S3BackupStore()
 
     var body: some Scene {
         WindowGroup {
@@ -13,6 +14,7 @@ struct RelayPulseApp: App {
                 .environment(store)
                 .environment(ledger)
                 .environment(auditStore)
+                .environment(s3BackupStore)
                 .onAppear {
                     auditStore.pruneEntries()
                     auditStore.log(.info, category: .system, message: "应用启动完成")
