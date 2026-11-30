@@ -17,14 +17,23 @@ struct RelayPulseApp: App {
                     auditStore.pruneEntries()
                     auditStore.log(.info, category: .system, message: "应用启动完成")
                     DailySettlementScheduler.shared.configure(stationStore: store, ledgerStore: ledger)
-                }
-                .onChange(of: scenePhase) { _, newPhase in
-                    switch newPhase {
-                    case .active:
+                    if scenePhase == .active {
                         Task {
                             await DailySettlementScheduler.shared.checkAndCatchUpOnForeground()
                         }
+                    }
+                }
+                .onChange(of: scenePhase) { oldPhase, newPhase in
+                    switch newPhase {
+                    case .active:
+                        guard oldPhase != .active else { return }
+                        Task {
+                            await DailySettlementScheduler.shared.checkAndCatchUpOnForeground()
+                        }
+                    case .inactive:
+                        ledger.flushLedgerSave()
                     case .background:
+                        ledger.flushLedgerSave()
                         DailySettlementScheduler.shared.scheduleNextBackgroundTask()
                     default:
                         break

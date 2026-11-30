@@ -9,6 +9,7 @@ final class DailySettlementScheduler {
 
     private var isRegistered = false
     private var foregroundTimerTask: Task<Void, Never>? = nil
+    private var activeForegroundCheckTask: Task<Void, Never>? = nil
 
     private weak var stationStore: StationStore?
     private weak var ledgerStore: ProfitLedgerStore?
@@ -75,44 +76,65 @@ final class DailySettlementScheduler {
     /// Called whenever the app becomes active: ensures missed yesterday settlement is caught up
     /// if iOS deferred the 23:59 background task overnight.
     func checkAndCatchUpOnForeground() async {
+        if let existingTask = activeForegroundCheckTask {
+            await existingTask.value
+            return
+        }
         guard let stationStore, let ledgerStore else { return }
         guard ledgerStore.scheduleConfig.isEnabled,
+              !ledgerStore.isSettling,
               !stationStore.isDemoMode,
               !stationStore.stations.filter(\.isEnabled).isEmpty else {
             return
         }
 
-        scheduleNextBackgroundTask()
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.activeForegroundCheckTask = nil }
 
-        let cal = Calendar.current
-        let now = Date()
+            self.scheduleNextBackgroundTask()
 
-        // 1. If autoCatchUpYesterday is enabled and yesterday has no record, settle yesterday!
-        if ledgerStore.scheduleConfig.autoCatchUpYesterday,
-           let yesterday = cal.date(byAdding: .day, value: -1, to: cal.startOfDay(for: now)) {
-            let yKey = DateFormatters.apiDay.string(from: yesterday)
-            if ledgerStore.records.first(where: { $0.dateKey == yKey }) == nil {
-                let record = await ledgerStore.settleDate(
-                    yesterday,
-                    trigger: .catchUpAuto,
-                    using: stationStore
-                )
-                await postSettlementNotificationIfEnabled(record: record)
+            let cal = Calendar.current
+            let now = Date()
+            let todayStart = cal.startOfDay(for: now)
+
+            // 1. If autoCatchUpYesterday is enabled and yesterday has no record (or only an incomplete pre-cutoff manual/backfill record), settle yesterday!
+            if ledgerStore.scheduleConfig.autoCatchUpYesterday,
+               !ledgerStore.isSettling,
+               let yesterday = cal.date(byAdding: .day, value: -1, to: todayStart) {
+                let yKey = DateFormatters.apiDay.string(from: yesterday)
+                let existing = ledgerStore.records.first(where: { $0.dateKey == yKey })
+                if self.needsYesterdayCatchUp(
+                    existingRecord: existing,
+                    yesterday: yesterday,
+                    endOfYesterday: todayStart,
+                    config: ledgerStore.scheduleConfig
+                ) {
+                    let record = await ledgerStore.settleDate(
+                        yesterday,
+                        trigger: .catchUpAuto,
+                        using: stationStore
+                    )
+                    await self.postSettlementNotificationIfEnabled(record: record)
+                }
+            }
+
+            // 2. If current time is already at or past today's target HH:mm (e.g. 23:59), settle today!
+            if !ledgerStore.isSettling,
+               self.isAtOrPastScheduledTime(now: now, config: ledgerStore.scheduleConfig) {
+                let todayKey = DateFormatters.apiDay.string(from: now)
+                if ledgerStore.lastAutoSettledDateKey != todayKey {
+                    let record = await ledgerStore.settleDate(
+                        now,
+                        trigger: .scheduledAuto,
+                        using: stationStore
+                    )
+                    await self.postSettlementNotificationIfEnabled(record: record)
+                }
             }
         }
-
-        // 2. If current time is already at or past today's target HH:mm (e.g. 23:59), settle today!
-        if isAtOrPastScheduledTime(now: now, config: ledgerStore.scheduleConfig) {
-            let todayKey = DateFormatters.apiDay.string(from: now)
-            if ledgerStore.lastAutoSettledDateKey != todayKey {
-                let record = await ledgerStore.settleDate(
-                    now,
-                    trigger: .scheduledAuto,
-                    using: stationStore
-                )
-                await postSettlementNotificationIfEnabled(record: record)
-            }
-        }
+        activeForegroundCheckTask = task
+        await task.value
     }
 
     // MARK: - Foreground 23:59 Clock Watcher
@@ -164,20 +186,39 @@ final class DailySettlementScheduler {
 
         let workTask = Task { @MainActor in
             guard ledgerStore.scheduleConfig.isEnabled,
+                  !ledgerStore.isSettling,
                   !stationStore.isDemoMode,
                   !stationStore.stations.filter(\.isEnabled).isEmpty else {
                 return
             }
 
-            // If iOS woke us shortly after midnight (00:00–06:00), settle yesterday; otherwise settle today!
+            // Determine target date relative to configured schedule time:
+            // if we're past today's HH:mm, settle today; otherwise iOS woke us after yesterday's scheduled run.
             let now = Date()
             let cal = Calendar.current
-            let hour = cal.component(.hour, from: now)
+            let todayStart = cal.startOfDay(for: now)
             let targetDate: Date
-            if hour < 6, let yesterday = cal.date(byAdding: .day, value: -1, to: cal.startOfDay(for: now)) {
+            if self.isAtOrPastScheduledTime(now: now, config: ledgerStore.scheduleConfig) {
+                targetDate = now
+            } else if let yesterday = cal.date(byAdding: .day, value: -1, to: todayStart) {
                 targetDate = yesterday
             } else {
                 targetDate = now
+            }
+
+            let targetKey = DateFormatters.apiDay.string(from: targetDate)
+            guard ledgerStore.lastAutoSettledDateKey != targetKey else { return }
+
+            if !cal.isDateInToday(targetDate) {
+                let existing = ledgerStore.records.first(where: { $0.dateKey == targetKey })
+                guard self.needsYesterdayCatchUp(
+                    existingRecord: existing,
+                    yesterday: cal.startOfDay(for: targetDate),
+                    endOfYesterday: todayStart,
+                    config: ledgerStore.scheduleConfig
+                ) else {
+                    return
+                }
             }
 
             let record = await ledgerStore.settleDate(
@@ -223,5 +264,28 @@ final class DailySettlementScheduler {
         let currentHour = cal.component(.hour, from: now)
         let currentMinute = cal.component(.minute, from: now)
         return (currentHour > config.hour) || (currentHour == config.hour && currentMinute >= config.minute)
+    }
+
+    private func needsYesterdayCatchUp(
+        existingRecord: DailyProfitRecord?,
+        yesterday: Date,
+        endOfYesterday: Date,
+        config: AutoSettlementConfig
+    ) -> Bool {
+        guard let existing = existingRecord else { return true }
+        let cal = Calendar.current
+        let scheduledCutoff = cal.date(
+            bySettingHour: config.hour,
+            minute: config.minute,
+            second: 0,
+            of: yesterday
+        ) ?? endOfYesterday
+        let effectiveCutoff = min(scheduledCutoff, endOfYesterday)
+        switch existing.triggerSource {
+        case .manual, .backfill:
+            return existing.settledAt < effectiveCutoff
+        case .scheduledAuto, .catchUpAuto:
+            return false
+        }
     }
 }

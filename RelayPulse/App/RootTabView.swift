@@ -47,7 +47,6 @@ struct RootTabView: View {
             if !store.effectiveStations.isEmpty {
                 await store.refreshAll()
             }
-            await DailySettlementScheduler.shared.checkAndCatchUpOnForeground()
         }
     }
 }

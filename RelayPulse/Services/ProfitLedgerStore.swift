@@ -7,7 +7,11 @@ final class ProfitLedgerStore {
     // MARK: - Persisted State
 
     var records: [DailyProfitRecord] = [] {
-        didSet { saveLedgerToDisk() }
+        didSet {
+            guard !isLoadingFromDisk else { return }
+            hasPendingDiskSave = true
+            scheduleLedgerSave()
+        }
     }
 
     var fixedCostItems: [FixedCostItem] = [] {
@@ -24,6 +28,18 @@ final class ProfitLedgerStore {
     var settlingProgressText: String? = nil
     var lastAutoCheckMessage: String? = nil
 
+    // MARK: - Concurrency & Background Disk I/O State
+
+    @ObservationIgnored private let ioQueue = DispatchQueue(label: "com.relaypulse.ledger.io", qos: .utility)
+    @ObservationIgnored private let resolvedLedgerFileURL: URL
+    @ObservationIgnored private var saveDebounceTask: Task<Void, Never>? = nil
+    @ObservationIgnored private var hasPendingDiskSave: Bool = false
+    @ObservationIgnored private var isLoadingFromDisk: Bool = false
+
+    @ObservationIgnored private var activeSettleTasks: [String: Task<DailyProfitRecord, Never>] = [:]
+    @ObservationIgnored private var activeBackfillTask: Task<Int, Never>? = nil
+    @ObservationIgnored private var activeSettlementBarrier: Task<Void, Never>? = nil
+
     private enum Keys {
         static let fixedCosts = "relaypulse.fixedCosts.v1"
         static let scheduleConfig = "relaypulse.settlementSchedule.v1"
@@ -31,6 +47,7 @@ final class ProfitLedgerStore {
     }
 
     init() {
+        self.resolvedLedgerFileURL = Self.makeLedgerFileURL()
         loadFixedCosts()
         loadScheduleConfig()
         loadLedgerFromDisk()
@@ -92,12 +109,14 @@ final class ProfitLedgerStore {
     // MARK: - Ledger Record Mutations
 
     func upsertRecord(_ record: DailyProfitRecord) {
-        if let idx = records.firstIndex(where: { $0.dateKey == record.dateKey }) {
-            records[idx] = record
+        var updated = records
+        if let idx = updated.firstIndex(where: { $0.dateKey == record.dateKey }) {
+            updated[idx] = record
         } else {
-            records.append(record)
+            updated.append(record)
         }
-        records.sort { $0.dateKey > $1.dateKey }
+        updated.sort { $0.dateKey > $1.dateKey }
+        records = updated
     }
 
     func updateNote(for dateKey: String, note: String) {
@@ -107,6 +126,7 @@ final class ProfitLedgerStore {
 
     func deleteRecord(_ record: DailyProfitRecord) {
         records.removeAll { $0.dateKey == record.dateKey }
+        flushLedgerSave()
     }
 
     // MARK: - Daily Settlement Engine
@@ -121,12 +141,73 @@ final class ProfitLedgerStore {
         let dayStart = cal.startOfDay(for: targetDate)
         let dateKey = DateFormatters.apiDay.string(from: dayStart)
 
+        if let existingTask = activeSettleTasks[dateKey] {
+            return await existingTask.value
+        }
+
+        while isSettling || activeSettlementBarrier != nil {
+            await activeSettlementBarrier?.value
+            if Task.isCancelled {
+                return makeFallbackSettlementRecord(
+                    dayStart: dayStart,
+                    dateKey: dateKey,
+                    currency: stationStore.displayCurrency,
+                    trigger: trigger
+                )
+            }
+            if let existingTask = activeSettleTasks[dateKey] {
+                return await existingTask.value
+            }
+        }
+
         isSettling = true
         settlingProgressText = "正在拉取 \(dateKey) 各站点数据..."
-        defer {
-            isSettling = false
-            settlingProgressText = nil
+
+        let task = Task<DailyProfitRecord, Never> { @MainActor [weak self] in
+            guard let self else {
+                return DailyProfitRecord(
+                    dateKey: dateKey,
+                    date: dayStart,
+                    currency: stationStore.displayCurrency,
+                    sales: nil,
+                    revenue: 0,
+                    channelCosts: [],
+                    totalChannelCost: 0,
+                    fixedCostItems: [],
+                    fixedCost: 0,
+                    totalCost: 0,
+                    netProfit: 0,
+                    profitMargin: 0,
+                    settledAt: Date(),
+                    triggerSource: trigger,
+                    note: ""
+                )
+            }
+            defer {
+                self.activeSettleTasks.removeValue(forKey: dateKey)
+                self.activeSettlementBarrier = nil
+                self.isSettling = false
+                self.settlingProgressText = nil
+            }
+            return await self.performSettleDate(
+                dayStart: dayStart,
+                dateKey: dateKey,
+                trigger: trigger,
+                using: stationStore
+            )
         }
+        activeSettleTasks[dateKey] = task
+        activeSettlementBarrier = Task { _ = await task.value }
+        return await task.value
+    }
+
+    private func performSettleDate(
+        dayStart: Date,
+        dateKey: String,
+        trigger: SettlementTrigger,
+        using stationStore: StationStore
+    ) async -> DailyProfitRecord {
+        let cal = Calendar.current
 
         if stationStore.isDemoMode {
             try? await Task.sleep(for: .milliseconds(300))
@@ -343,6 +424,7 @@ final class ProfitLedgerStore {
         )
 
         upsertRecord(settled)
+        flushLedgerSave()
         if trigger == .scheduledAuto || trigger == .catchUpAuto {
             lastAutoSettledDateKey = dateKey
             lastAutoCheckMessage = "\(dateKey) 已自动结算"
@@ -356,6 +438,36 @@ final class ProfitLedgerStore {
             durationMs: elapsedMs
         )
         return settled
+    }
+
+    private func makeFallbackSettlementRecord(
+        dayStart: Date,
+        dateKey: String,
+        currency: DisplayCurrency,
+        trigger: SettlementTrigger
+    ) -> DailyProfitRecord {
+        if let existing = records.first(where: { $0.dateKey == dateKey }) {
+            return existing
+        }
+        let activeFixed = fixedCostItems.filter(\.isEnabled)
+        let fixedTotal = activeFixed.reduce(0) { $0 + $1.dailyAmount }
+        return DailyProfitRecord(
+            dateKey: dateKey,
+            date: dayStart,
+            currency: currency,
+            sales: nil,
+            revenue: 0,
+            channelCosts: [],
+            totalChannelCost: 0,
+            fixedCostItems: activeFixed,
+            fixedCost: fixedTotal,
+            totalCost: fixedTotal,
+            netProfit: -fixedTotal,
+            profitMargin: 0,
+            settledAt: Date(),
+            triggerSource: trigger,
+            note: ""
+        )
     }
 
     private func cachedSingleDayMetrics(
@@ -416,12 +528,53 @@ final class ProfitLedgerStore {
             return 1
         }
 
+        if let existingBackfill = activeBackfillTask {
+            return await existingBackfill.value
+        }
+
+        while isSettling || activeSettlementBarrier != nil {
+            await activeSettlementBarrier?.value
+            if Task.isCancelled { return 0 }
+            if let existingBackfill = activeBackfillTask {
+                return await existingBackfill.value
+            }
+        }
+
         isSettling = true
         settlingProgressText = "正在批量拉取 \(startKey) 至 \(endKey)（共 \(targetDays.count) 天）..."
-        defer {
-            isSettling = false
-            settlingProgressText = nil
+
+        let task = Task<Int, Never> { @MainActor [weak self] in
+            guard let self else { return 0 }
+            defer {
+                self.activeBackfillTask = nil
+                self.activeSettlementBarrier = nil
+                self.isSettling = false
+                self.settlingProgressText = nil
+            }
+            return await self.performBackfillDateRange(
+                normalizedStart: normalizedStart,
+                normalizedEnd: normalizedEnd,
+                startKey: startKey,
+                endKey: endKey,
+                targetDays: targetDays,
+                overwriteExisting: overwriteExisting,
+                using: stationStore
+            )
         }
+        activeBackfillTask = task
+        activeSettlementBarrier = Task { _ = await task.value }
+        return await task.value
+    }
+
+    private func performBackfillDateRange(
+        normalizedStart: Date,
+        normalizedEnd: Date,
+        startKey: String,
+        endKey: String,
+        targetDays: [Date],
+        overwriteExisting: Bool,
+        using stationStore: StationStore
+    ) async -> Int {
 
         let startedAt = Date()
         let range = DateRangeSelection(preset: .custom, customStart: normalizedStart, customEnd: normalizedEnd)
@@ -495,9 +648,16 @@ final class ProfitLedgerStore {
         let fixedTotal = activeFixedItems.reduce(0) { $0 + $1.dailyAmount }
         var writtenCount = 0
 
+        var updatedRecords = records
+        var indexByDateKey: [String: Int] = [:]
+        indexByDateKey.reserveCapacity(updatedRecords.count)
+        for (idx, rec) in updatedRecords.enumerated() {
+            indexByDateKey[rec.dateKey] = idx
+        }
+
         for day in targetDays {
             let dayKey = DateFormatters.apiDay.string(from: day)
-            if !overwriteExisting && records.contains(where: { $0.dateKey == dayKey }) {
+            if !overwriteExisting && indexByDateKey[dayKey] != nil {
                 continue
             }
 
@@ -606,7 +766,7 @@ final class ProfitLedgerStore {
             let totalCost = totalChannelCost + fixedTotal
             let netProfit = revenue - totalCost
             let margin = revenue > 0 ? (netProfit / revenue) : 0
-            let existingNote = records.first(where: { $0.dateKey == dayKey })?.note ?? ""
+            let existingNote = indexByDateKey[dayKey].map { updatedRecords[$0].note } ?? ""
 
             let rec = DailyProfitRecord(
                 dateKey: dayKey,
@@ -625,8 +785,19 @@ final class ProfitLedgerStore {
                 triggerSource: .backfill,
                 note: existingNote
             )
-            upsertRecord(rec)
+            if let existingIdx = indexByDateKey[dayKey] {
+                updatedRecords[existingIdx] = rec
+            } else {
+                indexByDateKey[dayKey] = updatedRecords.count
+                updatedRecords.append(rec)
+            }
             writtenCount += 1
+        }
+
+        if writtenCount > 0 {
+            updatedRecords.sort { $0.dateKey > $1.dateKey }
+            records = updatedRecords
+            flushLedgerSave()
         }
 
         let elapsedMs = Int(Date().timeIntervalSince(startedAt) * 1000)
@@ -796,28 +967,54 @@ final class ProfitLedgerStore {
 
     // MARK: - Persistence (Application Support JSON + UserDefaults)
 
-    private var ledgerFileURL: URL {
+    private static func makeLedgerFileURL() -> URL {
         let fm = FileManager.default
         let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? fm.urls(for: .documentDirectory, in: .userDomainMask).first!
-        let dir = appSupport.appendingPathComponent("RelayPulse", isDirectory: true)
-        if !fm.fileExists(atPath: dir.path) {
-            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
-        }
-        return dir.appendingPathComponent("profit_ledger_v1.json")
+        return appSupport
+            .appendingPathComponent("RelayPulse", isDirectory: true)
+            .appendingPathComponent("profit_ledger_v1.json")
     }
 
     private func loadLedgerFromDisk() {
-        guard let data = try? Data(contentsOf: ledgerFileURL),
+        isLoadingFromDisk = true
+        defer { isLoadingFromDisk = false }
+        guard let data = try? Data(contentsOf: resolvedLedgerFileURL),
               let decoded = try? JSONDecoder().decode([DailyProfitRecord].self, from: data) else {
             return
         }
         records = decoded.sorted { $0.dateKey > $1.dateKey }
     }
 
-    private func saveLedgerToDisk() {
-        guard let data = try? JSONEncoder().encode(records) else { return }
-        try? data.write(to: ledgerFileURL, options: [.atomic])
+    private func scheduleLedgerSave() {
+        saveDebounceTask?.cancel()
+        saveDebounceTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(350))
+            guard !Task.isCancelled else { return }
+            self?.flushLedgerSave()
+        }
+    }
+
+    func flushLedgerSave() {
+        saveDebounceTask?.cancel()
+        saveDebounceTask = nil
+        guard hasPendingDiskSave else { return }
+        hasPendingDiskSave = false
+        let snapshot = records
+        let url = resolvedLedgerFileURL
+        ioQueue.async {
+            Self.writeLedgerSnapshot(snapshot, to: url)
+        }
+    }
+
+    nonisolated private static func writeLedgerSnapshot(_ snapshot: [DailyProfitRecord], to url: URL) {
+        let fm = FileManager.default
+        let dir = url.deletingLastPathComponent()
+        if !fm.fileExists(atPath: dir.path) {
+            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        guard let data = try? JSONEncoder().encode(snapshot) else { return }
+        try? data.write(to: url, options: [.atomic])
     }
 
     private func loadFixedCosts() {

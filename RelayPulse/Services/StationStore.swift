@@ -8,11 +8,15 @@ final class StationStore {
     // MARK: - Persisted State
 
     var stations: [RelayStation] = [] {
-        didSet { saveStations() }
+        didSet {
+            metricsRevision &+= 1
+            saveStations()
+        }
     }
 
     var displayCurrency: DisplayCurrency = .cny {
         didSet {
+            metricsRevision &+= 1
             UserDefaults.standard.set(displayCurrency.rawValue, forKey: Keys.displayCurrency)
         }
     }
@@ -25,14 +29,19 @@ final class StationStore {
 
     var isDemoMode: Bool = false {
         didSet {
+            metricsRevision &+= 1
             UserDefaults.standard.set(isDemoMode, forKey: Keys.isDemoMode)
         }
     }
 
     // MARK: - Live Runtime State
 
-    var selectedRange: DateRangeSelection = DateRangeSelection(preset: .today)
-    var snapshots: [UUID: StationUsageSnapshot] = [:]
+    var selectedRange: DateRangeSelection = DateRangeSelection(preset: .today) {
+        didSet { metricsRevision &+= 1 }
+    }
+    var snapshots: [UUID: StationUsageSnapshot] = [:] {
+        didSet { metricsRevision &+= 1 }
+    }
     var refreshingStationIDs: Set<UUID> = []
     var isRefreshingAll: Bool = false
     var lastUpdatedAt: Date? = nil
@@ -41,11 +50,16 @@ final class StationStore {
 
     /// Tracks per-range cached snapshots in memory so switching ranges renders instantly while refreshing
     private var rangeSnapshotCache: [String: [UUID: StationUsageSnapshot]] = [:]
-    /// Last known healthy snapshot per station across all refreshes (used as fallback if a 30s timeout occurs)
-    private var lastHealthySnapshots: [UUID: StationUsageSnapshot] = [:]
+    /// Last known healthy snapshot per range & station (used as same-range fallback if a 30s timeout occurs)
+    private var lastHealthySnapshots: [String: [UUID: StationUsageSnapshot]] = [:]
     /// Active full-refresh task handle (cancelled automatically on new range selection to prevent duplicate RPM spikes)
     private var activeRefreshTask: Task<Void, Never>? = nil
     private var refreshGeneration: Int = 0
+    /// Observed revision bumped whenever overviewMetrics inputs change
+    private var metricsRevision: Int = 0
+    @ObservationIgnored private var cachedOverviewMetricsRevision: Int = -1
+    @ObservationIgnored private var cachedOverviewMetricsDayKey: String = ""
+    @ObservationIgnored private var cachedOverviewMetrics: OverviewMetrics? = nil
 
     private enum Keys {
         static let stations = "relaypulse.stations.v1"
@@ -87,6 +101,21 @@ final class StationStore {
     }
 
     var overviewMetrics: OverviewMetrics {
+        let revision = metricsRevision
+        let dayKey = DateFormatters.apiDay.string(from: Date())
+        if cachedOverviewMetricsRevision == revision,
+           cachedOverviewMetricsDayKey == dayKey,
+           let cached = cachedOverviewMetrics {
+            return cached
+        }
+        let computed = computeOverviewMetrics()
+        cachedOverviewMetrics = computed
+        cachedOverviewMetricsRevision = revision
+        cachedOverviewMetricsDayKey = dayKey
+        return computed
+    }
+
+    private func computeOverviewMetrics() -> OverviewMetrics {
         let activeStations = enabledCostChannelStations
         var totalConverted: Double = 0
         var totalUSD: Double = 0
@@ -236,19 +265,25 @@ final class StationStore {
         if isDemoMode {
             isDemoMode = false
             snapshots.removeAll()
+            rangeSnapshotCache.removeAll()
+            lastHealthySnapshots.removeAll()
         }
         if station.role == .primarySales {
             demoteOtherPrimarySales(except: station.id)
         }
         KeychainStore.save(credentials, for: station.id)
         stations.append(station)
-        Task {
-            await refreshStation(station)
+        if station.isEnabled {
+            let gen = refreshGeneration
+            Task { [weak self] in
+                await self?.refreshStation(station, expectedGeneration: gen)
+            }
         }
     }
 
     func updateStation(_ station: RelayStation, credentials: StationSecretCredentials?) {
         guard let idx = stations.firstIndex(where: { $0.id == station.id }) else { return }
+        let previous = stations[idx]
         if station.role == .primarySales {
             demoteOtherPrimarySales(except: station.id)
         }
@@ -256,9 +291,22 @@ final class StationStore {
         if let credentials {
             KeychainStore.save(credentials, for: station.id)
         }
-        rangeSnapshotCache.removeAll()
-        // Re-apply exchange rate immediately to cached snapshot for snappy UX
-        if var existing = snapshots[station.id] {
+        purgeCachedSnapshots(for: station.id)
+
+        let shouldDiscardCurrentSnapshot = credentials != nil
+            || !station.isEnabled
+            || previous.baseURL != station.baseURL
+            || previous.provider != station.provider
+            || previous.authMethod != station.authMethod
+            || previous.usageScope != station.usageScope
+            || previous.accountIdentifier != station.accountIdentifier
+            || previous.userID != station.userID
+            || abs(previous.quotaPerUnit - station.quotaPerUnit) > 0.0001
+
+        if shouldDiscardCurrentSnapshot {
+            snapshots.removeValue(forKey: station.id)
+        } else if var existing = snapshots[station.id] {
+            // Re-apply exchange rate immediately to cached snapshot for snappy UX
             existing.periodConvertedCost = station.convertToDisplayCurrency(existing.periodCostUSD)
             existing.dailyPoints = existing.dailyPoints.map { pt in
                 var copy = pt
@@ -272,8 +320,13 @@ final class StationStore {
             }
             snapshots[station.id] = existing
         }
-        Task {
-            await refreshStation(station)
+        saveCachedSnapshots()
+
+        if station.isEnabled {
+            let gen = refreshGeneration
+            Task { [weak self] in
+                await self?.refreshStation(station, expectedGeneration: gen)
+            }
         }
     }
 
@@ -289,7 +342,7 @@ final class StationStore {
     func deleteStation(_ station: RelayStation) {
         stations.removeAll { $0.id == station.id }
         snapshots.removeValue(forKey: station.id)
-        rangeSnapshotCache.removeAll()
+        purgeCachedSnapshots(for: station.id)
         KeychainStore.delete(for: station.id)
         saveCachedSnapshots()
     }
@@ -299,9 +352,19 @@ final class StationStore {
         stations[idx].isEnabled.toggle()
         let toggled = stations[idx]
         if toggled.isEnabled && snapshots[toggled.id] == nil {
-            Task {
-                await refreshStation(toggled)
+            let gen = refreshGeneration
+            Task { [weak self] in
+                await self?.refreshStation(toggled, expectedGeneration: gen)
             }
+        }
+    }
+
+    private func purgeCachedSnapshots(for stationID: UUID) {
+        for key in rangeSnapshotCache.keys {
+            rangeSnapshotCache[key]?.removeValue(forKey: stationID)
+        }
+        for key in lastHealthySnapshots.keys {
+            lastHealthySnapshots[key]?.removeValue(forKey: stationID)
         }
     }
 
@@ -336,9 +399,11 @@ final class StationStore {
         selectedRange = newRange
         let key = rangeCacheKey(for: newRange)
 
-        // Show cached snapshot for this range immediately if available (zero flicker!)
+        // Show cached snapshot for this range immediately if available; otherwise clear stale range snapshots
         if let cachedForRange = rangeSnapshotCache[key] {
             snapshots = cachedForRange
+        } else {
+            snapshots = [:]
         }
 
         // Cancel any in-flight refresh for the previous range so requests never pile up or overwrite new data
@@ -396,8 +461,11 @@ final class StationStore {
         guard !Task.isCancelled, generation == refreshGeneration else { return }
         isRefreshingAll = false
         lastUpdatedAt = Date()
-        rangeSnapshotCache[rangeCacheKey(for: targetRange)] = snapshots
-        saveCachedSnapshots()
+        let targetRangeKey = rangeCacheKey(for: targetRange)
+        if targetRangeKey == rangeCacheKey(for: selectedRange) {
+            rangeSnapshotCache[targetRangeKey] = snapshots
+            saveCachedSnapshots(forRangeKey: targetRangeKey)
+        }
     }
 
     func refreshStation(
@@ -434,9 +502,10 @@ final class StationStore {
                 timeoutSeconds: RelayAPIService.defaultTimeoutSeconds
             )
 
-            // Ignore stale results if user already switched to another time range
+            // Ignore stale results if user already switched to another time range or deleted/disabled station
             if Task.isCancelled { return }
             if let expected = expectedGeneration, expected != refreshGeneration { return }
+            guard stations.contains(where: { $0.id == station.id && $0.isEnabled }) else { return }
 
             let elapsedMs = Int(Date().timeIntervalSince(startedAt) * 1000)
             KeychainStore.save(result.updatedCredentials, for: station.id)
@@ -460,15 +529,18 @@ final class StationStore {
 
             var freshSnapshot = result.snapshot
             freshSnapshot.isUsingFallbackCache = false
-            snapshots[station.id] = freshSnapshot
-            lastHealthySnapshots[station.id] = freshSnapshot
+            lastHealthySnapshots[rangeKey, default: [:]][station.id] = freshSnapshot
             rangeSnapshotCache[rangeKey, default: [:]][station.id] = freshSnapshot
-            lastUpdatedAt = Date()
-            saveCachedSnapshots()
 
-            // Clear fallback notice if all enabled stations are healthy now
-            if enabledStations.allSatisfy({ snapshots[$0.id]?.isUsingFallbackCache != true }) {
-                fallbackNoticeBanner = nil
+            if rangeKey == rangeCacheKey(for: selectedRange) {
+                snapshots[station.id] = freshSnapshot
+                lastUpdatedAt = Date()
+                saveCachedSnapshots(forRangeKey: rangeKey)
+
+                // Clear fallback notice if all enabled stations are healthy now
+                if enabledStations.allSatisfy({ snapshots[$0.id]?.isUsingFallbackCache != true }) {
+                    fallbackNoticeBanner = nil
+                }
             }
 
             AuditLogStore.shared.log(
@@ -490,31 +562,35 @@ final class StationStore {
         } catch {
             if Task.isCancelled { return }
             if let expected = expectedGeneration, expected != refreshGeneration { return }
+            guard stations.contains(where: { $0.id == station.id && $0.isEnabled }) else { return }
 
             let elapsedMs = Int(Date().timeIntervalSince(startedAt) * 1000)
             let isTimeout: Bool = {
                 if case RelayAPIError.timeout = error { return true }
                 return false
             }()
+            let isCurrentRange = (rangeKey == rangeCacheKey(for: selectedRange))
 
-            // Pick the freshest available cached snapshot for fallback: same-range cache -> current snapshot -> last healthy snapshot
+            // Pick the freshest available cached snapshot for fallback within the SAME range only
             let fallbackSource = rangeSnapshotCache[rangeKey]?[station.id]
-                ?? snapshots[station.id]
-                ?? lastHealthySnapshots[station.id]
+                ?? lastHealthySnapshots[rangeKey]?[station.id]
 
             if var cached = fallbackSource {
                 let cacheTimeStr = DateFormatters.shortTime.string(from: cached.updatedAt)
                 let notice: String
                 if isTimeout {
                     notice = "请求超过 30 秒未返回，已使用 \(cacheTimeStr) 的缓存数据兜底"
-                    fallbackNoticeBanner = "「\(station.name)」更新超时（>30s），已使用最近一次缓存数据兜底展示"
                 } else {
                     notice = "本次更新失败（\(error.localizedDescription)），已使用 \(cacheTimeStr) 的缓存数据兜底"
-                    fallbackNoticeBanner = "「\(station.name)」同步异常，已保留最近一次缓存数据兜底展示"
                 }
                 cached.errorMessage = notice
                 cached.isUsingFallbackCache = true
-                snapshots[station.id] = cached
+                if isCurrentRange {
+                    fallbackNoticeBanner = isTimeout
+                        ? "「\(station.name)」更新超时（>30s），已使用最近一次缓存数据兜底展示"
+                        : "「\(station.name)」同步异常，已保留最近一次缓存数据兜底展示"
+                    snapshots[station.id] = cached
+                }
 
                 AuditLogStore.shared.log(
                     .warning,
@@ -526,27 +602,29 @@ final class StationStore {
                 )
             } else {
                 let errMsg = isTimeout ? "请求超过 30 秒未返回，且暂无可用历史缓存" : error.localizedDescription
-                if isTimeout {
-                    fallbackNoticeBanner = "「\(station.name)」更新超时（>30s），暂无历史缓存可兜底"
+                if isCurrentRange {
+                    if isTimeout {
+                        fallbackNoticeBanner = "「\(station.name)」更新超时（>30s），暂无历史缓存可兜底"
+                    }
+                    snapshots[station.id] = StationUsageSnapshot(
+                        stationID: station.id,
+                        accountLabel: station.accountIdentifier.isEmpty ? station.name : station.accountIdentifier,
+                        balanceUSD: nil,
+                        lifetimeUsedUSD: nil,
+                        periodCostUSD: 0,
+                        periodConvertedCost: 0,
+                        periodRequests: 0,
+                        periodTokens: 0,
+                        periodInputTokens: 0,
+                        periodOutputTokens: 0,
+                        periodCacheTokens: 0,
+                        dailyPoints: RelayAPIService.fillMissingBuckets(points: [], range: range, exchangeRate: station.exchangeRate),
+                        modelStats: [],
+                        updatedAt: Date(),
+                        errorMessage: errMsg,
+                        isUsingFallbackCache: false
+                    )
                 }
-                snapshots[station.id] = StationUsageSnapshot(
-                    stationID: station.id,
-                    accountLabel: station.accountIdentifier.isEmpty ? station.name : station.accountIdentifier,
-                    balanceUSD: nil,
-                    lifetimeUsedUSD: nil,
-                    periodCostUSD: 0,
-                    periodConvertedCost: 0,
-                    periodRequests: 0,
-                    periodTokens: 0,
-                    periodInputTokens: 0,
-                    periodOutputTokens: 0,
-                    periodCacheTokens: 0,
-                    dailyPoints: RelayAPIService.fillMissingBuckets(points: [], range: range, exchangeRate: station.exchangeRate),
-                    modelStats: [],
-                    updatedAt: Date(),
-                    errorMessage: errMsg,
-                    isUsingFallbackCache: false
-                )
 
                 AuditLogStore.shared.log(
                     .error,
@@ -812,11 +890,15 @@ final class StationStore {
         }
     }
 
-    private func saveCachedSnapshots() {
+    private func saveCachedSnapshots(forRangeKey expectedKey: String? = nil) {
         guard !isDemoMode else { return }
+        let currentRangeKey = rangeCacheKey(for: selectedRange)
+        if let expectedKey, expectedKey != currentRangeKey {
+            return
+        }
         if let encoded = try? JSONEncoder().encode(snapshots) {
             UserDefaults.standard.set(encoded, forKey: Keys.cachedSnapshots)
-            UserDefaults.standard.set(rangeCacheKey(for: selectedRange), forKey: Keys.cachedSnapshotsRangeKey)
+            UserDefaults.standard.set(currentRangeKey, forKey: Keys.cachedSnapshotsRangeKey)
         }
     }
 
@@ -830,7 +912,7 @@ final class StationStore {
             snapshots = decoded
             rangeSnapshotCache[expectedRangeKey] = decoded
             for (id, snap) in decoded where snap.errorMessage == nil {
-                lastHealthySnapshots[id] = snap
+                lastHealthySnapshots[expectedRangeKey, default: [:]][id] = snap
             }
         }
     }
