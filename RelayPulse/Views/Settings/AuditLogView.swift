@@ -1,46 +1,37 @@
 import SwiftUI
+import UIKit
+import UniformTypeIdentifiers
 
 struct AuditLogView: View {
     @Environment(AuditLogStore.self) private var auditStore
 
     @State private var filterLevel: AuditLogLevel? = nil
     @State private var searchText: String = ""
-    @State private var expandedEntryIDs: Set<UUID> = []
+    @State private var cachedFilteredEntries: [AuditLogEntry] = []
+    @State private var selectedEntry: AuditLogEntry? = nil
     @State private var showClearConfirm: Bool = false
-
-    private var filteredEntries: [AuditLogEntry] {
-        auditStore.entries.filter { entry in
-            if let level = filterLevel, entry.level != level {
-                return false
-            }
-            let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            if !q.isEmpty {
-                let hay = [
-                    entry.message,
-                    entry.detail ?? "",
-                    entry.stationName ?? "",
-                    entry.category.rawValue,
-                    entry.level.title
-                ].joined(separator: " ").lowercased()
-                return hay.contains(q)
-            }
-            return true
-        }
-    }
-
-    private var warningOrErrorCount: Int {
-        auditStore.entries.filter { $0.level >= .warning }.count
-    }
 
     var body: some View {
         ZStack {
             LiquidAmbientBackground(accent: Color(hex: "#38BDF8"))
 
             ScrollView {
-                LazyVStack(spacing: 14) {
+                LazyVStack(spacing: 10) {
                     configCard
+                        .padding(.bottom, 4)
+
                     filterBar
-                    logListSection
+                        .padding(.bottom, 4)
+
+                    if cachedFilteredEntries.isEmpty {
+                        emptyStateCard
+                    } else {
+                        ForEach(cachedFilteredEntries) { entry in
+                            AuditLogRowView(entry: entry) {
+                                selectedEntry = entry
+                            }
+                        }
+                    }
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 8)
@@ -54,7 +45,7 @@ struct AuditLogView: View {
             ToolbarItem(placement: .topBarTrailing) {
                 HStack(spacing: 10) {
                     ShareLink(
-                        item: auditStore.exportPlainText(),
+                        item: AuditLogExportDocument(entries: auditStore.entries, config: auditStore.config),
                         preview: SharePreview("RelayPulse 审计日志.log")
                     ) {
                         Image(systemName: "square.and.arrow.up")
@@ -70,6 +61,23 @@ struct AuditLogView: View {
                 }
             }
         }
+        .onAppear {
+            updateFilteredEntries()
+        }
+        .onChange(of: auditStore.revision) { _, _ in
+            updateFilteredEntries()
+        }
+        .onChange(of: filterLevel) { _, _ in
+            updateFilteredEntries()
+        }
+        .onChange(of: searchText) { _, _ in
+            updateFilteredEntries()
+        }
+        .sheet(item: $selectedEntry) { entry in
+            AuditLogDetailSheet(entry: entry)
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+        }
         .alert("清空全部审计日志？", isPresented: $showClearConfirm) {
             Button("取消", role: .cancel) {}
             Button("确认清空", role: .destructive) {
@@ -77,6 +85,33 @@ struct AuditLogView: View {
             }
         } message: {
             Text("将删除当前本地保存的 \(auditStore.entries.count) 条审计日志记录。")
+        }
+    }
+
+    private func updateFilteredEntries() {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let source = auditStore.entries
+
+        if filterLevel == nil && query.isEmpty {
+            cachedFilteredEntries = source
+            return
+        }
+
+        cachedFilteredEntries = source.filter { entry in
+            if let level = filterLevel, entry.level != level {
+                return false
+            }
+            if !query.isEmpty {
+                let matches = entry.message.localizedCaseInsensitiveContains(query)
+                    || (entry.detail?.localizedCaseInsensitiveContains(query) ?? false)
+                    || (entry.stationName?.localizedCaseInsensitiveContains(query) ?? false)
+                    || entry.category.rawValue.localizedCaseInsensitiveContains(query)
+                    || entry.level.title.localizedCaseInsensitiveContains(query)
+                if !matches {
+                    return false
+                }
+            }
+            return true
         }
     }
 
@@ -138,8 +173,8 @@ struct AuditLogView: View {
 
             HStack(spacing: 12) {
                 Label("共 \(auditStore.entries.count) 条", systemImage: "list.bullet")
-                if warningOrErrorCount > 0 {
-                    Label("\(warningOrErrorCount) 条告警/错误", systemImage: "exclamationmark.triangle.fill")
+                if auditStore.warningOrErrorCount > 0 {
+                    Label("\(auditStore.warningOrErrorCount) 条告警/错误", systemImage: "exclamationmark.triangle.fill")
                         .foregroundStyle(Color(hex: "#F59E0B"))
                 }
                 Spacer()
@@ -165,7 +200,7 @@ struct AuditLogView: View {
                 HStack(spacing: 8) {
                     filterChip(title: "全部 (\(auditStore.entries.count))", level: nil, color: Color(hex: "#38BDF8"))
                     ForEach(AuditLogLevel.allCases.reversed()) { level in
-                        let count = auditStore.entries.filter { $0.level == level }.count
+                        let count = auditStore.levelCounts[level, default: 0]
                         filterChip(title: "\(level.title) (\(count))", level: level, color: level.color)
                     }
                 }
@@ -191,42 +226,42 @@ struct AuditLogView: View {
         .liquidGlassPill(tint: active ? color.opacity(0.28) : nil, interactive: true)
     }
 
-    // MARK: - Log List
+    // MARK: - Empty State
 
-    private var logListSection: some View {
+    private var emptyStateCard: some View {
         VStack(spacing: 10) {
-            if filteredEntries.isEmpty {
-                VStack(spacing: 10) {
-                    Image(systemName: "checkmark.shield")
-                        .font(.title2)
-                        .foregroundStyle(.secondary)
-                    Text(auditStore.entries.isEmpty ? "暂无审计日志" : "当前筛选条件下无匹配日志")
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(.secondary)
-                }
-                .frame(maxWidth: .infinity)
-                .padding(32)
-                .liquidGlassCard(cornerRadius: 22)
-            } else {
-                ForEach(filteredEntries) { entry in
-                    logRow(entry)
-                }
-            }
+            Image(systemName: "checkmark.shield")
+                .font(.title2)
+                .foregroundStyle(.secondary)
+            Text(auditStore.entries.isEmpty ? "暂无审计日志" : "当前筛选条件下无匹配日志")
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(.secondary)
         }
+        .frame(maxWidth: .infinity)
+        .padding(32)
+        .liquidGlassCard(cornerRadius: 22)
     }
+}
 
-    private func logRow(_ entry: AuditLogEntry) -> some View {
-        let expanded = expandedEntryIDs.contains(entry.id)
+// MARK: - Lightweight Log Row
 
-        return Button {
-            withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
-                if expanded {
-                    expandedEntryIDs.remove(entry.id)
-                } else {
-                    expandedEntryIDs.insert(entry.id)
-                }
-            }
-        } label: {
+private struct AuditLogRowButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .opacity(configuration.isPressed ? 0.72 : 1.0)
+    }
+}
+
+private struct AuditLogRowView: View {
+    let entry: AuditLogEntry
+    let onTap: () -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+
+        Button(action: onTap) {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(alignment: .center, spacing: 6) {
                     Image(systemName: entry.level.iconName)
@@ -254,10 +289,10 @@ struct AuditLogView: View {
                             .lineLimit(1)
                     }
 
-                    Spacer()
+                    Spacer(minLength: 4)
 
                     if let ms = entry.durationMs {
-                        Text(formatDuration(ms))
+                        Text(Self.formatDuration(ms))
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(ms >= 29_000 ? Color(hex: "#F59E0B") : .secondary)
                             .monospacedDigit()
@@ -273,31 +308,43 @@ struct AuditLogView: View {
                     Text(detail)
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                        .lineLimit(expanded ? nil : 2)
+                        .lineLimit(2)
                         .multilineTextAlignment(.leading)
                 }
 
-                HStack {
+                HStack(spacing: 4) {
                     Text(Self.timestampFormatter.string(from: entry.timestamp))
                         .font(.caption2)
                         .foregroundStyle(.tertiary)
                         .monospacedDigit()
                     Spacer()
-                    if let detail = entry.detail, !detail.isEmpty {
-                        Text(expanded ? "收起" : "展开详情")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
+                    Text("查看详情")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.tertiary)
                 }
             }
             .padding(14)
             .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                shape.fill(colorScheme == .dark ? Color.white.opacity(0.07) : Color.white.opacity(0.78))
+            )
+            .overlay(
+                shape
+                    .strokeBorder(
+                        Color.primary.opacity(colorScheme == .dark ? 0.11 : 0.08),
+                        lineWidth: 0.6
+                    )
+                    .allowsHitTesting(false)
+            )
+            .contentShape(shape)
         }
-        .buttonStyle(.plain)
-        .liquidGlassCard(cornerRadius: 18)
+        .buttonStyle(AuditLogRowButtonStyle())
     }
 
-    private func formatDuration(_ ms: Int) -> String {
+    static func formatDuration(_ ms: Int) -> String {
         if ms >= 1000 {
             return String(format: "%.1fs", Double(ms) / 1000.0)
         }
@@ -310,4 +357,175 @@ struct AuditLogView: View {
         df.locale = Locale(identifier: "en_US_POSIX")
         return df
     }()
+}
+
+// MARK: - Log Detail Sheet
+
+private struct AuditLogDetailSheet: View {
+    let entry: AuditLogEntry
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var didCopy: Bool = false
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                LiquidAmbientBackground(accent: entry.level.color)
+
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        metadataCard
+                        messageCard
+                        detailCard
+                    }
+                    .padding(16)
+                }
+            }
+            .navigationTitle("日志详情")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button(didCopy ? "已复制" : "复制") {
+                        copyEntryToPasteboard()
+                    }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("关闭") {
+                        dismiss()
+                    }
+                    .fontWeight(.semibold)
+                }
+            }
+        }
+    }
+
+    private var metadataCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                Image(systemName: entry.level.iconName)
+                    .font(.title3)
+                    .foregroundStyle(entry.level.color)
+
+                Text(entry.level.chineseTitle)
+                    .font(.headline.weight(.semibold))
+                    .foregroundStyle(entry.level.color)
+
+                Spacer()
+
+                Text(entry.category.rawValue)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(Color.primary.opacity(0.08), in: Capsule())
+            }
+
+            Divider().opacity(0.22)
+
+            VStack(alignment: .leading, spacing: 8) {
+                metadataRow(label: "记录时间", value: Self.fullTimestampFormatter.string(from: entry.timestamp))
+                if let station = entry.stationName, !station.isEmpty {
+                    metadataRow(label: "关联站点", value: station)
+                }
+                if let ms = entry.durationMs {
+                    metadataRow(label: "操作耗时", value: "\(AuditLogRowView.formatDuration(ms)) (\(ms) ms)")
+                }
+                metadataRow(label: "日志 ID", value: entry.id.uuidString)
+            }
+        }
+        .padding(16)
+        .liquidGlassCard(cornerRadius: 22)
+    }
+
+    private var messageCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("事件摘要")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+
+            Text(entry.message)
+                .font(.body.weight(.medium))
+                .foregroundStyle(.primary)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(16)
+        .liquidGlassCard(cornerRadius: 22)
+    }
+
+    private var detailCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("详细信息")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+
+            if let detail = entry.detail, !detail.isEmpty {
+                Text(detail)
+                    .font(.callout.monospaced())
+                    .foregroundStyle(.primary)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                Text("无附加详情")
+                    .font(.subheadline)
+                    .foregroundStyle(.tertiary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .padding(16)
+        .liquidGlassCard(cornerRadius: 22)
+    }
+
+    private func metadataRow(label: String, value: String) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            Text(label)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .frame(width: 64, alignment: .leading)
+            Text(value)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.primary)
+                .monospacedDigit()
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func copyEntryToPasteboard() {
+        var lines: [String] = [
+            "[\(Self.fullTimestampFormatter.string(from: entry.timestamp))] [\(entry.level.title.uppercased())] [\(entry.category.rawValue)]"
+        ]
+        if let station = entry.stationName, !station.isEmpty {
+            lines[0] += " [\(station)]"
+        }
+        lines[0] += " \(entry.message)"
+        if let ms = entry.durationMs {
+            lines[0] += " (\(ms)ms)"
+        }
+        if let detail = entry.detail, !detail.isEmpty {
+            lines.append("详情: \(detail)")
+        }
+        UIPasteboard.general.string = lines.joined(separator: "\n")
+        didCopy = true
+    }
+
+    private static let fullTimestampFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
+        df.locale = Locale(identifier: "en_US_POSIX")
+        return df
+    }()
+}
+
+// MARK: - On-Demand Plain-Text Export
+
+private struct AuditLogExportDocument: Transferable, Sendable {
+    let entries: [AuditLogEntry]
+    let config: AuditLogConfig
+
+    static var transferRepresentation: some TransferRepresentation {
+        DataRepresentation(exportedContentType: .plainText) { document in
+            Data(AuditLogStore.formatPlainText(entries: document.entries, config: document.config).utf8)
+        }
+    }
 }

@@ -2,7 +2,7 @@ import Foundation
 import Observation
 import SwiftUI
 
-enum AuditLogLevel: Int, Codable, CaseIterable, Identifiable, Comparable {
+enum AuditLogLevel: Int, Codable, CaseIterable, Identifiable, Comparable, Sendable {
     case debug = 0
     case info = 1
     case warning = 2
@@ -51,7 +51,7 @@ enum AuditLogLevel: Int, Codable, CaseIterable, Identifiable, Comparable {
     }
 }
 
-enum AuditLogCategory: String, Codable, CaseIterable, Identifiable {
+enum AuditLogCategory: String, Codable, CaseIterable, Identifiable, Sendable {
     case sync = "网络同步"
     case auth = "站点认证"
     case settlement = "利润结算"
@@ -61,7 +61,7 @@ enum AuditLogCategory: String, Codable, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
-enum AuditLogRetention: Int, Codable, CaseIterable, Identifiable {
+enum AuditLogRetention: Int, Codable, CaseIterable, Identifiable, Sendable {
     case oneDay = 1
     case threeDays = 3
     case sevenDays = 7
@@ -76,7 +76,7 @@ enum AuditLogRetention: Int, Codable, CaseIterable, Identifiable {
     }
 }
 
-struct AuditLogConfig: Codable, Equatable {
+struct AuditLogConfig: Codable, Equatable, Sendable {
     var isEnabled: Bool
     var minimumLevel: AuditLogLevel
     var retentionDays: AuditLogRetention
@@ -92,7 +92,7 @@ struct AuditLogConfig: Codable, Equatable {
     }
 }
 
-struct AuditLogEntry: Identifiable, Codable, Hashable {
+struct AuditLogEntry: Identifiable, Codable, Hashable, Sendable {
     var id: UUID
     var timestamp: Date
     var level: AuditLogLevel
@@ -128,25 +128,36 @@ struct AuditLogEntry: Identifiable, Codable, Hashable {
 final class AuditLogStore {
     static let shared = AuditLogStore()
 
-    var entries: [AuditLogEntry] = []
+    private(set) var entries: [AuditLogEntry] = []
+    private(set) var levelCounts: [AuditLogLevel: Int] = [:]
+    private(set) var warningOrErrorCount: Int = 0
+    private(set) var revision: Int = 0
+
     var config: AuditLogConfig = AuditLogConfig() {
         didSet {
+            guard !isInitializing, config != oldValue else { return }
             saveConfig()
             pruneEntries()
         }
     }
 
     private let maxStoredEntries = 2000
+    private let ioQueue = DispatchQueue(label: "com.relaypulse.auditlog.io", qos: .utility)
+    private let logFileURL: URL
     private var saveWorkItem: Task<Void, Never>? = nil
+    private var isInitializing = true
+    private var hasLoadedFromDisk = false
+    private var didClearBeforeLoad = false
 
     private enum Keys {
         static let config = "relaypulse.auditLog.config.v1"
     }
 
     private init() {
+        self.logFileURL = Self.resolveLogFileURL()
         loadConfig()
-        loadEntriesFromDisk()
-        pruneEntries()
+        isInitializing = false
+        loadEntriesFromDiskAsync()
     }
 
     // MARK: - Logging API
@@ -174,29 +185,37 @@ final class AuditLogStore {
         if entries.count > maxStoredEntries {
             entries.removeLast(entries.count - maxStoredEntries)
         }
+        didMutateEntries()
         scheduleDiskSave()
     }
 
     func pruneEntries() {
         let cutoff = Calendar.current.date(byAdding: .day, value: -config.retentionDays.rawValue, to: Date()) ?? .distantPast
-        let beforeCount = entries.count
-        entries.removeAll { entry in
-            entry.timestamp < cutoff || entry.level < config.minimumLevel
+        let filtered = entries.filter { entry in
+            entry.timestamp >= cutoff && entry.level >= config.minimumLevel
         }
-        if entries.count > maxStoredEntries {
-            entries = Array(entries.prefix(maxStoredEntries))
-        }
-        if entries.count != beforeCount {
-            saveEntriesToDiskNow()
-        }
-    }
-
-    func clearAll() {
-        entries.removeAll()
+        let capped = filtered.count > maxStoredEntries ? Array(filtered.prefix(maxStoredEntries)) : filtered
+        guard capped.count != entries.count else { return }
+        entries = capped
+        didMutateEntries()
         saveEntriesToDiskNow()
     }
 
+    func clearAll() {
+        didClearBeforeLoad = true
+        saveWorkItem?.cancel()
+        if !entries.isEmpty {
+            entries.removeAll()
+            didMutateEntries()
+        }
+        saveEntriesToDiskNow(force: true)
+    }
+
     func exportPlainText() -> String {
+        Self.formatPlainText(entries: entries, config: config)
+    }
+
+    nonisolated static func formatPlainText(entries: [AuditLogEntry], config: AuditLogConfig) -> String {
         let df = DateFormatter()
         df.dateFormat = "yyyy-MM-dd HH:mm:ss"
         df.locale = Locale(identifier: "en_US_POSIX")
@@ -224,17 +243,31 @@ final class AuditLogStore {
         return lines.joined(separator: "\n")
     }
 
+    // MARK: - Derived State
+
+    private func didMutateEntries() {
+        var counts: [AuditLogLevel: Int] = [:]
+        var warnErr = 0
+        for entry in entries {
+            counts[entry.level, default: 0] += 1
+            if entry.level >= .warning {
+                warnErr += 1
+            }
+        }
+        levelCounts = counts
+        warningOrErrorCount = warnErr
+        revision &+= 1
+    }
+
     // MARK: - Persistence
 
-    private var logFileURL: URL {
+    private static func resolveLogFileURL() -> URL {
         let fm = FileManager.default
         let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? fm.urls(for: .documentDirectory, in: .userDomainMask).first!
-        let dir = appSupport.appendingPathComponent("RelayPulse", isDirectory: true)
-        if !fm.fileExists(atPath: dir.path) {
-            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
-        }
-        return dir.appendingPathComponent("audit_logs_v1.json")
+        return appSupport
+            .appendingPathComponent("RelayPulse", isDirectory: true)
+            .appendingPathComponent("audit_logs_v1.json")
     }
 
     private func scheduleDiskSave() {
@@ -246,17 +279,68 @@ final class AuditLogStore {
         }
     }
 
-    private func saveEntriesToDiskNow() {
-        guard let data = try? JSONEncoder().encode(entries) else { return }
-        try? data.write(to: logFileURL, options: [.atomic])
+    private func saveEntriesToDiskNow(force: Bool = false) {
+        guard force || hasLoadedFromDisk else { return }
+        let snapshot = entries
+        let url = logFileURL
+        ioQueue.async {
+            let fm = FileManager.default
+            let dir = url.deletingLastPathComponent()
+            if !fm.fileExists(atPath: dir.path) {
+                try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            }
+            guard let data = try? JSONEncoder().encode(snapshot) else { return }
+            try? data.write(to: url, options: [.atomic])
+        }
     }
 
-    private func loadEntriesFromDisk() {
-        guard let data = try? Data(contentsOf: logFileURL),
-              let decoded = try? JSONDecoder().decode([AuditLogEntry].self, from: data) else {
+    private func loadEntriesFromDiskAsync() {
+        let url = logFileURL
+        ioQueue.async { [weak self] in
+            let loaded: [AuditLogEntry]?
+            if let data = try? Data(contentsOf: url),
+               let decoded = try? JSONDecoder().decode([AuditLogEntry].self, from: data) {
+                loaded = decoded.sorted { $0.timestamp > $1.timestamp }
+            } else {
+                loaded = nil
+            }
+            Task { @MainActor [weak self] in
+                self?.finishDiskLoad(with: loaded)
+            }
+        }
+    }
+
+    private func finishDiskLoad(with loadedEntries: [AuditLogEntry]?) {
+        hasLoadedFromDisk = true
+        guard !didClearBeforeLoad, let loadedEntries, !loadedEntries.isEmpty else {
+            if !didClearBeforeLoad && !entries.isEmpty {
+                scheduleDiskSave()
+            }
             return
         }
-        entries = decoded.sorted { $0.timestamp > $1.timestamp }
+
+        let hadPendingLogs = !entries.isEmpty
+        var merged: [AuditLogEntry]
+        if entries.isEmpty {
+            merged = loadedEntries
+        } else {
+            let existingIDs = Set(entries.map(\.id))
+            merged = entries + loadedEntries.filter { !existingIDs.contains($0.id) }
+            merged.sort { $0.timestamp > $1.timestamp }
+        }
+
+        let beforePruneCount = merged.count
+        let cutoff = Calendar.current.date(byAdding: .day, value: -config.retentionDays.rawValue, to: Date()) ?? .distantPast
+        merged.removeAll { $0.timestamp < cutoff || $0.level < config.minimumLevel }
+        if merged.count > maxStoredEntries {
+            merged = Array(merged.prefix(maxStoredEntries))
+        }
+
+        entries = merged
+        didMutateEntries()
+        if hadPendingLogs || merged.count != beforePruneCount {
+            saveEntriesToDiskNow()
+        }
     }
 
     private func loadConfig() {
