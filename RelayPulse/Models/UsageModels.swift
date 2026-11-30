@@ -42,7 +42,7 @@ struct DateRangeSelection: Equatable, Hashable {
     var customEnd: Date
 
     init(
-        preset: TimeRangePreset = .last7Days,
+        preset: TimeRangePreset = .today,
         customStart: Date = Calendar.current.date(byAdding: .day, value: -13, to: Date()) ?? Date(),
         customEnd: Date = Date()
     ) {

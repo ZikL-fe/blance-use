@@ -31,7 +31,7 @@ final class StationStore {
 
     // MARK: - Live Runtime State
 
-    var selectedRange: DateRangeSelection = DateRangeSelection(preset: .last7Days)
+    var selectedRange: DateRangeSelection = DateRangeSelection(preset: .today)
     var snapshots: [UUID: StationUsageSnapshot] = [:]
     var refreshingStationIDs: Set<UUID> = []
     var isRefreshingAll: Bool = false
@@ -53,6 +53,7 @@ final class StationStore {
         static let defaultExchangeRate = "relaypulse.defaultRate.v1"
         static let isDemoMode = "relaypulse.demoMode.v1"
         static let cachedSnapshots = "relaypulse.snapshots.cache.v1"
+        static let cachedSnapshotsRangeKey = "relaypulse.snapshots.cache.range.v1"
     }
 
     init() {
@@ -815,13 +816,19 @@ final class StationStore {
         guard !isDemoMode else { return }
         if let encoded = try? JSONEncoder().encode(snapshots) {
             UserDefaults.standard.set(encoded, forKey: Keys.cachedSnapshots)
+            UserDefaults.standard.set(rangeCacheKey(for: selectedRange), forKey: Keys.cachedSnapshotsRangeKey)
         }
     }
 
     private func loadCachedSnapshots() {
+        let expectedRangeKey = rangeCacheKey(for: selectedRange)
+        guard UserDefaults.standard.string(forKey: Keys.cachedSnapshotsRangeKey) == expectedRangeKey else {
+            return
+        }
         if let data = UserDefaults.standard.data(forKey: Keys.cachedSnapshots),
            let decoded = try? JSONDecoder().decode([UUID: StationUsageSnapshot].self, from: data) {
             snapshots = decoded
+            rangeSnapshotCache[expectedRangeKey] = decoded
             for (id, snap) in decoded where snap.errorMessage == nil {
                 lastHealthySnapshots[id] = snap
             }
