@@ -191,7 +191,12 @@ struct StationsListView: View {
                         }
                         ProviderBadge(provider: station.provider)
                         ExchangeRatePill(rate: station.exchangeRate, currency: store.displayCurrency, provider: station.provider)
-                        Label(station.provider == .remail ? "API Key" : station.authMethod.shortName, systemImage: station.authMethod.iconName)
+                        Label(
+                            station.provider == .remail
+                                ? (station.authMethod == .password ? "邮箱自动登录" : "API Key / Cookie")
+                                : station.authMethod.shortName,
+                            systemImage: station.authMethod.iconName
+                        )
                             .font(.caption2.weight(.medium))
                             .foregroundStyle(.secondary)
                             .padding(.horizontal, 7)

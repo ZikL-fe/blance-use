@@ -14,9 +14,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version (without leading v, default 0.0.4)"
+        description: "Release version (without leading v, default 0.0.5)"
         required: false
-        default: "0.0.4"
+        default: "0.0.5"
 
 permissions:
   contents: read
@@ -68,7 +68,7 @@ jobs:
             VERSION="${GITHUB_REF_SHORT#v}"
           fi
           if [ -z "$VERSION" ]; then
-            VERSION="0.0.4"
+            VERSION="0.0.5"
           fi
           VERSION="${VERSION#v}"
 
@@ -168,5 +168,6 @@ jobs:
             - 支持 **今日 / 近7天 / 近30天 / 自定义时间范围** 消耗统计
             - 支持 **主站点销售额 + 上游渠道成本 + 每日固定成本** 自动核算利润，内置 **每晚 23:59 定时结算** 与 **历史账本审查 / CSV 导出**
             - 支持 **账号密码** 与 **访问令牌 / API Key (`rk-...`)** 认证，独立设置每个站点 **汇率转换比例**
+            - **ReMail 后台自动过盾登录**：内置隐藏 WebKit 自动完成 Cloudflare Turnstile 并提取会话 Cookie，Cookie 失效自动重登，可选 CapSolver / 2Captcha 纯后台验证
             - 适配 **iOS 26 / iOS 27 Liquid Glass 液态玻璃** 视觉交互
             - 本包为未签名 IPA，可使用 TrollStore、AltStore、SideStore、Sideloadly 等工具自行签名安装。

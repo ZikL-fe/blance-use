@@ -105,21 +105,47 @@ enum RemailAPIClient {
 
     static func testAndLogin(
         station: RelayStation,
-        credentials: StationSecretCredentials
+        credentials: StationSecretCredentials,
+        twoFactorCodeProvider: RemailTwoFactorCodeProvider? = nil
     ) async throws -> StationConnectionResult {
         let session = RelayAPIService.makeEphemeralSession()
         let baseURL = station.normalizedBaseURL
         var creds = credentials
 
+        // Mode 0: ReMail email/password auto login (passes Cloudflare Turnstile in background)
+        if let autoLogin = resolveAutoLoginCredentials(station: station, credentials: creds) {
+            let loginResult = try await RemailAutoLoginService.login(
+                baseURL: baseURL,
+                email: autoLogin.email,
+                password: autoLogin.password,
+                twoFactorCodeProvider: twoFactorCodeProvider
+            )
+            creds.password = autoLogin.password
+            creds.accessToken = loginResult.cookieHeader
+            creds.sessionCookie = loginResult.cookieHeader
+            let me = try await fetchConsoleMe(baseURL: baseURL, cookie: loginResult.cookieHeader, session: session)
+            let wallet = try? await fetchConsoleWallet(baseURL: baseURL, cookie: loginResult.cookieHeader, session: session)
+            let label = nonEmpty(me.nickname) ?? nonEmpty(me.name) ?? nonEmpty(me.username) ?? nonEmpty(me.email) ?? "ReMail 控制台"
+            return StationConnectionResult(
+                accountLabel: "\(label) (自动登录)",
+                detectedUserID: me.id.map { String($0.value) } ?? wallet?.userId.map { String($0.value) } ?? loginResult.detectedUserID,
+                balanceUSD: wallet?.consumerBalance?.value,
+                lifetimeUsedUSD: wallet?.historicalSpend?.value,
+                detectedQuotaPerUnit: nil,
+                updatedCredentials: creds
+            )
+        }
+
         let rawCredential = (creds.accessToken ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !rawCredential.isEmpty else {
-            throw RelayAPIError.missingCredentials("请输入 ReMail API Key (rk-...) 或网页控制台 Cookie")
+            throw RelayAPIError.missingCredentials("请输入 ReMail 登录邮箱和密码、API Key (rk-...) 或网页控制台 Cookie")
         }
 
         // Mode 1: Console Session Cookie -> 1 single request for 365-day history via /v1/dashboard!
         if isConsoleCookie(rawCredential) {
             let cleanCookie = normalizeConsoleCookie(rawCredential)
             creds.accessToken = cleanCookie
+            creds.sessionCookie = cleanCookie
             let me = try await fetchConsoleMe(baseURL: baseURL, cookie: cleanCookie, session: session)
             let wallet = try? await fetchConsoleWallet(baseURL: baseURL, cookie: cleanCookie, session: session)
             let label = nonEmpty(me.nickname) ?? nonEmpty(me.name) ?? nonEmpty(me.username) ?? nonEmpty(me.email) ?? "ReMail 控制台"
@@ -160,6 +186,18 @@ enum RemailAPIClient {
         )
     }
 
+    private static func resolveAutoLoginCredentials(
+        station: RelayStation,
+        credentials: StationSecretCredentials
+    ) -> (email: String, password: String)? {
+        guard station.authMethod == .password else { return nil }
+        let email = station.accountIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let password = credentials.password, !password.isEmpty, !email.isEmpty else {
+            return nil
+        }
+        return (email, password)
+    }
+
     // MARK: - Fetch Usage Snapshot
 
     static func fetchUsage(
@@ -170,23 +208,66 @@ enum RemailAPIClient {
         let session = RelayAPIService.makeEphemeralSession()
         let baseURL = station.normalizedBaseURL
         var creds = credentials
+        let autoLogin = resolveAutoLoginCredentials(station: station, credentials: creds)
 
-        let rawCredential = (creds.accessToken ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        var rawCredential = (creds.accessToken ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // Password mode: obtain a fresh Cloudflare Turnstile session cookie when none is stored yet
+        if let autoLogin, !isConsoleCookie(rawCredential) {
+            let loginResult = try await RemailAutoLoginService.login(
+                baseURL: baseURL,
+                email: autoLogin.email,
+                password: autoLogin.password,
+                twoFactorCodeProvider: nil
+            )
+            creds.accessToken = loginResult.cookieHeader
+            creds.sessionCookie = loginResult.cookieHeader
+            rawCredential = loginResult.cookieHeader
+        }
+
         guard !rawCredential.isEmpty else {
-            throw RelayAPIError.missingCredentials("缺少 ReMail API Key 或控制台 Cookie")
+            throw RelayAPIError.missingCredentials("缺少 ReMail 登录邮箱密码、API Key 或控制台 Cookie")
         }
 
         // Mode 1: Console Cookie -> /v1/dashboard?createdFrom=...&createdTo=... (Literally 1 request, RPM = 1!)
         if isConsoleCookie(rawCredential) {
             let cleanCookie = normalizeConsoleCookie(rawCredential)
             creds.accessToken = cleanCookie
-            let (snapshot, uid) = try await fetchViaConsoleDashboard(
-                station: station,
-                cookie: cleanCookie,
-                range: range,
-                session: session
-            )
-            return (snapshot, creds, uid, nil)
+            creds.sessionCookie = cleanCookie
+            do {
+                let (snapshot, uid) = try await fetchViaConsoleDashboard(
+                    station: station,
+                    cookie: cleanCookie,
+                    range: range,
+                    session: session
+                )
+                return (snapshot, creds, uid, nil)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch let error as RelayAPIError {
+                var isUnauthorized = false
+                if case .unauthorized = error {
+                    isUnauthorized = true
+                }
+                if isUnauthorized, let autoLogin {
+                    let loginResult = try await RemailAutoLoginService.login(
+                        baseURL: baseURL,
+                        email: autoLogin.email,
+                        password: autoLogin.password,
+                        twoFactorCodeProvider: nil
+                    )
+                    creds.accessToken = loginResult.cookieHeader
+                    creds.sessionCookie = loginResult.cookieHeader
+                    let (snapshot, uid) = try await fetchViaConsoleDashboard(
+                        station: station,
+                        cookie: loginResult.cookieHeader,
+                        range: range,
+                        session: session
+                    )
+                    return (snapshot, creds, uid, nil)
+                }
+                throw error
+            }
         }
 
         // Mode 2: Official OpenAPI Key (`Bearer rk-...`) with Incremental Local Order Cache & Pacing

@@ -50,8 +50,7 @@ enum RelayProviderType: String, Codable, CaseIterable, Identifiable {
 
     var supportsPasswordLogin: Bool {
         switch self {
-        case .sub2api, .newAPI: return true
-        case .remail: return false
+        case .sub2api, .newAPI, .remail: return true
         }
     }
 

@@ -9,6 +9,10 @@ struct SettingsView: View {
     @State private var showClearAlert: Bool = false
     @State private var showScheduleSheet: Bool = false
     @State private var showFixedCostSheet: Bool = false
+    @State private var solverSettings: TurnstileSolverSettings = TurnstileSolverSettings()
+    @State private var solverAPIKey: String = ""
+    @State private var showSolverAPIKey: Bool = false
+    @State private var solverSavedHint: String? = nil
 
     var body: some View {
         NavigationStack {
@@ -21,6 +25,7 @@ struct SettingsView: View {
                         profitAccountingCard
                         auditLogCard
                         s3BackupCard
+                        remailSolverCard
                         demoModeCard
                         protocolTipsCard
                         aboutCard
@@ -34,6 +39,9 @@ struct SettingsView: View {
             .navigationBarTitleDisplayMode(.large)
             .onAppear {
                 defaultRateInput = ValueFormatter.rate(store.defaultExchangeRate)
+                solverSettings = TurnstileSolverStore.loadSettings()
+                solverAPIKey = TurnstileSolverStore.loadAPIKey()
+                solverSavedHint = nil
             }
             .sheet(isPresented: $showScheduleSheet) {
                 ScheduleSettingsSheet()
@@ -196,7 +204,7 @@ struct SettingsView: View {
                         .foregroundStyle(.tertiary)
                 }
 
-                Text("查看站点同步耗时、30 秒超时兜底、23:59 结算与异常详情；可配置保留日志级别与保留天数。")
+                Text("查看站点同步耗时、超时兜底（常规 30 秒 / ReMail 自动登录最长 90 秒）、23:59 结算与异常详情；可配置保留日志级别与保留天数。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.leading)
@@ -352,6 +360,85 @@ struct SettingsView: View {
         .liquidGlassCard(cornerRadius: 24)
     }
 
+    private var remailSolverCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Label("ReMail 后台过盾设置", systemImage: "lock.shield.fill")
+                .font(.headline.weight(.semibold))
+                .foregroundStyle(.primary)
+
+            Text("ReMail 邮箱密码登录需要 Cloudflare Turnstile。未配置外部服务时，应用会在后台用隐藏 WebKit 自动执行登录页获取 token（无需手动点击）；若 Cloudflare 强制要求交互验证，配置外部验证服务后可在纯后台完成过盾。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Toggle("启用外部 Turnstile 验证服务", isOn: $solverSettings.enabled)
+                .tint(Color(hex: "#F59E0B"))
+
+            if solverSettings.enabled {
+                Picker("验证服务", selection: $solverSettings.provider) {
+                    ForEach(TurnstileSolverProvider.allCases) { item in
+                        Text(item.displayName).tag(item)
+                    }
+                }
+                .pickerStyle(.segmented)
+
+                HStack(spacing: 8) {
+                    Group {
+                        if showSolverAPIKey {
+                            TextField("API Key", text: $solverAPIKey)
+                        } else {
+                            SecureField("API Key", text: $solverAPIKey)
+                        }
+                    }
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .textFieldStyle(.plain)
+                    .padding(10)
+                    .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                    Button {
+                        showSolverAPIKey.toggle()
+                    } label: {
+                        Image(systemName: showSolverAPIKey ? "eye.slash.fill" : "eye.fill")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                Text(solverSettings.provider == .capSolver
+                     ? "在 capsolver.com 控制台获取 API Key。使用 AntiTurnstileTaskProxyLess 任务，按次计费。"
+                     : "在 2captcha.com 控制台获取 API Key。使用 Turnstile 任务，按次计费。")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+
+            HStack(spacing: 8) {
+                if let hint = solverSavedHint {
+                    Text(hint)
+                        .font(.caption2)
+                        .foregroundStyle(Color(hex: "#10B981"))
+                }
+                Spacer()
+                Button("保存过盾配置") {
+                    TurnstileSolverStore.saveSettings(solverSettings)
+                    TurnstileSolverStore.saveAPIKey(solverAPIKey)
+                    if solverSettings.enabled && !solverAPIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        solverSavedHint = "已保存，ReMail 自动登录将使用外部验证服务"
+                    } else if solverSettings.enabled {
+                        solverSavedHint = "已保存，但尚未填写 API Key"
+                    } else {
+                        solverSavedHint = "已保存，将使用内置 WebKit 自动登录"
+                    }
+                }
+                .font(.caption.weight(.semibold))
+                .glassButtonStyle()
+            }
+        }
+        .padding(18)
+        .liquidGlassCard(cornerRadius: 24)
+    }
+
     private var protocolTipsCard: some View {
         VStack(alignment: .leading, spacing: 12) {
             Label("接入与计费说明", systemImage: "book.closed.fill")
@@ -367,7 +454,7 @@ struct SettingsView: View {
             )
             tipRow(
                 title: "ReMail (remail.best) 接入提示",
-                detail: "ReMail 网页登录受 Cloudflare Turnstile 人机验证保护，官方开放 API 使用 Bearer rk-... 鉴权。请在 remail.best 个人中心生成 rk- API Key 填入，应用通过 /v1/open/wallet 与 /v1/open/orders 自动统计净消费积分（扣除退款）与项目明细。"
+                detail: "支持三种方式：① 邮箱密码自动登录：应用在后台通过隐藏 WebKit 自动加载登录页获取 Cloudflare Turnstile token 并提取会话 Cookie，Cookie 失效时自动重新登录；② 官方开放 API Key (rk-...)：在 remail.best 个人中心生成后填入，调用 /v1/open/* 自动统计净消费积分；③ 手动网页登录提取 Cookie。若 Cloudflare 强制交互验证，可在上方配置 CapSolver / 2Captcha 实现纯后台过盾。"
             )
             tipRow(
                 title: "多平台独立汇率折算",
@@ -401,7 +488,7 @@ struct SettingsView: View {
                     .foregroundStyle(.secondary)
             }
             Spacer()
-            Text("v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.0.4")")
+            Text("v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.0.5")")
                 .font(.caption.weight(.semibold))
                 .monospacedDigit()
                 .padding(.horizontal, 10)

@@ -46,6 +46,18 @@ struct StationConnectionResult {
 
 enum RelayAPIService {
     static let defaultTimeoutSeconds: Int = 30
+    /// ReMail email/password auto login may need to wait for Cloudflare Turnstile or an external solver.
+    static let remailAutoLoginTimeoutSeconds: Int = 90
+
+    static func effectiveTimeoutSeconds(
+        for station: RelayStation,
+        requested: Int = defaultTimeoutSeconds
+    ) -> Int {
+        if station.provider == .remail && station.authMethod == .password {
+            return max(requested, remailAutoLoginTimeoutSeconds)
+        }
+        return requested
+    }
 
     /// Rejects unencrypted public HTTP and unconfirmed local HTTP requests before sending credentials.
     static func validateTransportSecurity(for station: RelayStation) throws {
@@ -74,19 +86,25 @@ enum RelayAPIService {
 
     static func testAndLogin(
         station: RelayStation,
-        credentials: StationSecretCredentials
+        credentials: StationSecretCredentials,
+        twoFactorCodeProvider: RemailTwoFactorCodeProvider? = nil
     ) async throws -> StationConnectionResult {
         let start = Date()
         do {
             try validateTransportSecurity(for: station)
-            let result: StationConnectionResult = try await withOperationTimeout(seconds: defaultTimeoutSeconds) {
+            let timeoutSeconds = effectiveTimeoutSeconds(for: station)
+            let result: StationConnectionResult = try await withOperationTimeout(seconds: timeoutSeconds) {
                 switch station.provider {
                 case .sub2api:
                     return try await Sub2APIClient.testAndLogin(station: station, credentials: credentials)
                 case .newAPI:
                     return try await NewAPIClient.testAndLogin(station: station, credentials: credentials)
                 case .remail:
-                    return try await RemailAPIClient.testAndLogin(station: station, credentials: credentials)
+                    return try await RemailAPIClient.testAndLogin(
+                        station: station,
+                        credentials: credentials,
+                        twoFactorCodeProvider: twoFactorCodeProvider
+                    )
                 }
             }
             let elapsed = Int(Date().timeIntervalSince(start) * 1000)
@@ -120,7 +138,8 @@ enum RelayAPIService {
         timeoutSeconds: Int = defaultTimeoutSeconds
     ) async throws -> (snapshot: StationUsageSnapshot, updatedCredentials: StationSecretCredentials, detectedUserID: String?, detectedQuotaPerUnit: Double?) {
         try validateTransportSecurity(for: station)
-        return try await withOperationTimeout(seconds: timeoutSeconds) {
+        let effectiveTimeout = effectiveTimeoutSeconds(for: station, requested: timeoutSeconds)
+        return try await withOperationTimeout(seconds: effectiveTimeout) {
             switch station.provider {
             case .sub2api:
                 return try await Sub2APIClient.fetchUsage(station: station, credentials: credentials, range: range)

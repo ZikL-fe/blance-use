@@ -13,7 +13,7 @@
 - **认证方式说明**：
   - **Sub2API**：支持账号密码登录（`POST /api/v1/auth/login`，自动续期 Refresh Token）与访问令牌登录（JWT Token / `sk-` Key）。
   - **NewAPI**：支持账号密码登录（独立隔离 Session Cookie）与系统访问令牌登录（支持 `New-Api-User` ID / `sk-` Key）。
-  - **ReMail (`remail.best`)**：基于官方 OpenAPI（`https://remail.best/openapi.json`）的 `Authorization: Bearer rk-...` 鉴权，调用 `/v1/open/apikey/profile`、`/v1/open/wallet`、`/v1/open/orders`（及 `/v1/open/wallet/transactions` 兜底）拉取钱包余额与各项目消耗。（注：ReMail 网页端 `/v1/login` 需 Cloudflare Turnstile 人机验证，因此开放 API 统一采用 `rk-...` API Key 认证。）
+  - **ReMail (`remail.best`)**：支持三种登录方式：① **邮箱密码后台自动过盾登录**：应用在后台用隐藏 `WKWebView` 自动加载官网登录页、获取 Cloudflare Turnstile token 并调用 `/v1/login` 提取 `sid` 会话 Cookie，Cookie 失效时用保存的密码自动重登（无需手动打开浏览器）；若 Cloudflare 强制交互验证，可在设置中配置 **CapSolver / 2Captcha** 外部 Turnstile 验证服务实现纯后台过盾，或使用网页交互登录手动完成一次；② 官方 OpenAPI `Authorization: Bearer rk-...` API Key（`/v1/open/apikey/profile`、`/v1/open/wallet`、`/v1/open/orders` 及 `/v1/open/wallet/transactions` 兜底）；③ 手动网页登录提取的控制台 Cookie（可直接调用 `/v1/dashboard` 一次拉取最长 365 天历史）。
   - 登录表单内置 **「测试连接并验证登录」**，自动探测余额、User ID 与 NewAPI `quota_per_unit`。
 - **每站点独立汇率转换比例**：
   - 针对不同中转站折扣汇率差异（如 1.5 元/刀、2 元/刀、原价 7.2 元/刀）及 ReMail 积分折算比例，添加/编辑或详情页均可独立设置，总览自动精准折算汇总。

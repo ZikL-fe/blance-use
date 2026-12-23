@@ -540,6 +540,7 @@ final class StationStore {
         let creds = KeychainStore.load(for: station.id)
         let startedAt = Date()
         let rangeKey = rangeCacheKey(for: range)
+        let opTimeout = RelayAPIService.effectiveTimeoutSeconds(for: station)
 
         AuditLogStore.shared.log(
             .debug,
@@ -554,7 +555,7 @@ final class StationStore {
                 station: station,
                 credentials: creds,
                 range: range,
-                timeoutSeconds: RelayAPIService.defaultTimeoutSeconds
+                timeoutSeconds: opTimeout
             )
 
             // Ignore stale results if user already switched to another time range or deleted/disabled station
@@ -634,7 +635,7 @@ final class StationStore {
                 let cacheTimeStr = DateFormatters.shortTime.string(from: cached.updatedAt)
                 let notice: String
                 if isTimeout {
-                    notice = "请求超过 30 秒未返回，已使用 \(cacheTimeStr) 的缓存数据兜底"
+                    notice = "请求超过 \(opTimeout) 秒未返回，已使用 \(cacheTimeStr) 的缓存数据兜底"
                 } else {
                     notice = "本次更新失败（\(error.localizedDescription)），已使用 \(cacheTimeStr) 的缓存数据兜底"
                 }
@@ -642,7 +643,7 @@ final class StationStore {
                 cached.isUsingFallbackCache = true
                 if isCurrentRange {
                     fallbackNoticeBanner = isTimeout
-                        ? "「\(station.name)」更新超时（>30s），已使用最近一次缓存数据兜底展示"
+                        ? "「\(station.name)」更新超时（>\(opTimeout)s），已使用最近一次缓存数据兜底展示"
                         : "「\(station.name)」同步异常，已保留最近一次缓存数据兜底展示"
                     snapshots[station.id] = cached
                 }
@@ -651,15 +652,15 @@ final class StationStore {
                     .warning,
                     category: .sync,
                     station: station.name,
-                    message: isTimeout ? "同步超时 (>30s)，已自动降级使用缓存兜底" : "同步异常，已自动降级使用缓存兜底",
+                    message: isTimeout ? "同步超时 (>\(opTimeout)s)，已自动降级使用缓存兜底" : "同步异常，已自动降级使用缓存兜底",
                     detail: "原因: \(error.localizedDescription) | 缓存时间: \(cacheTimeStr)",
                     durationMs: elapsedMs
                 )
             } else {
-                let errMsg = isTimeout ? "请求超过 30 秒未返回，且暂无可用历史缓存" : error.localizedDescription
+                let errMsg = isTimeout ? "请求超过 \(opTimeout) 秒未返回，且暂无可用历史缓存" : error.localizedDescription
                 if isCurrentRange {
                     if isTimeout {
-                        fallbackNoticeBanner = "「\(station.name)」更新超时（>30s），暂无历史缓存可兜底"
+                        fallbackNoticeBanner = "「\(station.name)」更新超时（>\(opTimeout)s），暂无历史缓存可兜底"
                     }
                     snapshots[station.id] = StationUsageSnapshot(
                         stationID: station.id,

@@ -25,6 +25,9 @@ struct StationEditorSheet: View {
     @State private var showSecretText: Bool = false
     @State private var showAdvanced: Bool = false
     @State private var showWebLoginSheet: Bool = false
+    @State private var showRemailTwoFactorPrompt: Bool = false
+    @State private var remailTwoFactorCode: String = ""
+    @State private var remailTwoFactorContinuation: CheckedContinuation<String?, Never>? = nil
 
     @State private var isTesting: Bool = false
     @State private var testStatusMessage: String? = nil
@@ -161,6 +164,21 @@ struct StationEditorSheet: View {
                     applyWebLoginCapture(captured)
                 }
             }
+            .alert("ReMail 两步验证", isPresented: $showRemailTwoFactorPrompt) {
+                TextField("6 位验证码", text: $remailTwoFactorCode)
+                    .keyboardType(.numberPad)
+                Button("验证") {
+                    resolveRemailTwoFactor(remailTwoFactorCode)
+                }
+                Button("取消", role: .cancel) {
+                    resolveRemailTwoFactor(nil)
+                }
+            } message: {
+                Text("请输入认证器中的 6 位验证码完成 ReMail 登录")
+            }
+            .onDisappear {
+                resolveRemailTwoFactor(nil)
+            }
         }
     }
 
@@ -183,6 +201,8 @@ struct StationEditorSheet: View {
                                 provider = item
                                 if !item.supportsPasswordLogin {
                                     authMethod = .accessToken
+                                } else if item == .remail && !isEditing {
+                                    authMethod = .password
                                 }
                                 if item == .remail {
                                     role = .costChannel
@@ -445,11 +465,13 @@ struct StationEditorSheet: View {
                         .font(.title3)
                         .foregroundStyle(Color(hex: "#38BDF8"))
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("网页交互登录（支持 CF 人机验证 / 2FA / 第三方登录）")
+                        Text(provider == .remail ? "网页交互登录（手动过盾备用）" : "网页交互登录（支持 CF 人机验证 / 2FA / 第三方登录）")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.primary)
                             .multilineTextAlignment(.leading)
-                        Text("在内置浏览器中手动点击人机验证完成登录，自动提取凭据")
+                        Text(provider == .remail && authMethod == .password
+                             ? "后台自动验证被 Cloudflare 拦截时，可在此手动完成一次人机验证并登录"
+                             : "在内置浏览器中手动点击人机验证完成登录，自动提取凭据")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
@@ -472,12 +494,17 @@ struct StationEditorSheet: View {
                     }
                 }
                 .pickerStyle(.segmented)
-            } else {
-                HStack(spacing: 8) {
-                    Image(systemName: "key.horizontal.fill")
+            }
+
+            if provider == .remail {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: authMethod == .password ? "lock.shield.fill" : "key.horizontal.fill")
                         .foregroundStyle(Color(hex: "#F59E0B"))
-                    Text("ReMail 认证：API Key (rk-...) 或 控制台 Cookie")
+                    Text(authMethod == .password
+                         ? "ReMail 自动登录：后台加载登录页完成 Cloudflare Turnstile 并获取会话 Cookie，无需手动打开浏览器；邮箱与密码仅保存在 Keychain。"
+                         : "ReMail 令牌模式：填写官方开放 API Key (rk-...)，或手动网页登录后提取的控制台 Cookie。")
                         .font(.caption.weight(.semibold))
+                        .fixedSize(horizontal: false, vertical: true)
                     Spacer()
                 }
                 .padding(10)
@@ -489,8 +516,8 @@ struct StationEditorSheet: View {
                     Text(provider.accountPlaceholder)
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    TextField(provider == .sub2api ? "name@example.com" : "username", text: userEditedBinding($accountIdentifier))
-                        .keyboardType(provider == .sub2api ? .emailAddress : .default)
+                    TextField(provider == .newAPI ? "username" : "name@example.com", text: userEditedBinding($accountIdentifier))
+                        .keyboardType(provider == .newAPI ? .default : .emailAddress)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .textFieldStyle(.plain)
@@ -519,6 +546,12 @@ struct StationEditorSheet: View {
                 Text("密码仅加密存储在本地 iOS 钥匙串 (Keychain)，用于自动刷新失效会话。")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
+
+                if provider == .remail {
+                    Text("点击「测试连接并验证登录」时会在后台自动通过 Cloudflare Turnstile 并提取会话 Cookie，无需手动操作浏览器。")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
             } else {
                 VStack(alignment: .leading, spacing: 6) {
                     Text(provider.tokenPlaceholder)
@@ -555,7 +588,7 @@ struct StationEditorSheet: View {
                      ? "支持 Sub2API 网页端 JWT Token（完整每日/模型趋势）或 sk- API Key（基础余额统计）。"
                      : (provider == .newAPI
                         ? "推荐在 NewAPI「个人设置 -> 系统访问令牌」生成访问令牌，并填写对应的数字 User ID。"
-                        : "支持两种凭据：① 官方开放 API Key（rk-...），不会过期，通过订单与钱包流水统计；② 网页端登录后复制的 Cookie（含 =），可直接调用 /v1/dashboard 一次拉取最长 365 天历史每日消耗与各项目统计。"))
+                        : "支持两种凭据：① 官方开放 API Key（rk-...），不会过期，通过订单与钱包流水统计；② 网页端登录后复制的 Cookie（含 =），可直接调用 /v1/dashboard 一次拉取最长 365 天历史每日消耗与各项目统计。也可以切换到「账号密码登录」使用后台自动过盾登录。"))
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
@@ -830,8 +863,22 @@ struct StationEditorSheet: View {
         defer { isTesting = false }
 
         let (draft, creds) = buildDraftStationAndCreds()
+        var twoFactorProvider: RemailTwoFactorCodeProvider? = nil
+        if provider == .remail && authMethod == .password {
+            twoFactorProvider = { @MainActor in
+                await withCheckedContinuation { (continuation: CheckedContinuation<String?, Never>) in
+                    self.remailTwoFactorCode = ""
+                    self.remailTwoFactorContinuation = continuation
+                    self.showRemailTwoFactorPrompt = true
+                }
+            }
+        }
         do {
-            let result = try await RelayAPIService.testAndLogin(station: draft, credentials: creds)
+            let result = try await RelayAPIService.testAndLogin(
+                station: draft,
+                credentials: creds,
+                twoFactorCodeProvider: twoFactorProvider
+            )
             verifiedCredentials = result.updatedCredentials
             if let detectedUID = result.detectedUserID, !detectedUID.isEmpty {
                 userID = detectedUID
@@ -849,6 +896,15 @@ struct StationEditorSheet: View {
             testSucceeded = false
             testStatusMessage = error.localizedDescription
         }
+    }
+
+    private func resolveRemailTwoFactor(_ rawCode: String?) {
+        let continuation = remailTwoFactorContinuation
+        remailTwoFactorContinuation = nil
+        if showRemailTwoFactorPrompt {
+            showRemailTwoFactorPrompt = false
+        }
+        continuation?.resume(returning: rawCode)
     }
 
     private func saveStation() {

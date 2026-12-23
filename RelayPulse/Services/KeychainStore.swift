@@ -4,6 +4,11 @@ import Security
 enum KeychainStore {
     private static let service = "com.relaypulse.app.credentials"
     private static let s3CredentialsAccount = "s3.backup.credentials"
+    private static let turnstileSolverKeyAccount = "remail.turnstileSolver.apiKey"
+
+    private struct TurnstileSolverKeyPayload: Codable {
+        let apiKey: String
+    }
 
     static func save(_ credentials: StationSecretCredentials, for stationID: UUID) {
         saveCodable(credentials, forAccount: accountKey(for: stationID))
@@ -27,6 +32,19 @@ enum KeychainStore {
 
     static func deleteS3Credentials() {
         deleteAccount(s3CredentialsAccount)
+    }
+
+    static func saveTurnstileSolverKey(_ apiKey: String) {
+        let trimmed = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            deleteAccount(turnstileSolverKeyAccount)
+        } else {
+            saveCodable(TurnstileSolverKeyPayload(apiKey: trimmed), forAccount: turnstileSolverKeyAccount)
+        }
+    }
+
+    static func loadTurnstileSolverKey() -> String {
+        loadCodable(TurnstileSolverKeyPayload.self, forAccount: turnstileSolverKeyAccount)?.apiKey ?? ""
     }
 
     private static func saveCodable<T: Encodable>(_ value: T, forAccount account: String) {
