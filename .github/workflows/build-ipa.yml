@@ -24,7 +24,7 @@ permissions:
 jobs:
   build-unsigned-ipa:
     name: Build RelayPulse Unsigned IPA (iOS 26/27 Liquid Glass)
-    runs-on: macos-26
+    runs-on: macos-15
     permissions:
       contents: read
     outputs:
