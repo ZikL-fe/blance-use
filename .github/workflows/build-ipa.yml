@@ -14,9 +14,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version (without leading v, default 0.0.5)"
+        description: "Release version (without leading v, default 0.0.6)"
         required: false
-        default: "0.0.5"
+        default: "0.0.6"
 
 permissions:
   contents: read
@@ -68,7 +68,7 @@ jobs:
             VERSION="${GITHUB_REF_SHORT#v}"
           fi
           if [ -z "$VERSION" ]; then
-            VERSION="0.0.5"
+            VERSION="0.0.6"
           fi
           VERSION="${VERSION#v}"
 

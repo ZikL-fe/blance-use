@@ -488,7 +488,7 @@ struct SettingsView: View {
                     .foregroundStyle(.secondary)
             }
             Spacer()
-            Text("v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.0.5")")
+            Text("v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.0.6")")
                 .font(.caption.weight(.semibold))
                 .monospacedDigit()
                 .padding(.horizontal, 10)
