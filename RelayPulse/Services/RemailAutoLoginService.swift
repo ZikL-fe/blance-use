@@ -366,21 +366,47 @@ private final class RemailHiddenWebLoginSession {
         guard let webView else {
             throw RemailAutoLoginError.hostUnavailable
         }
+
+        var callError: Error?
         do {
-            let result = try await webView.callAsyncJavaScript(body, arguments: arguments, in: nil, in: .page)
-            guard let string = result as? String,
-                  let data = string.data(using: .utf8),
-                  let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                throw RemailAutoLoginError.loginFailed(0, "内置登录脚本返回了无法解析的数据")
-            }
-            return object
+            // The script stores its JSON envelope on `window.__remailAutoResult`.
+            // Do not rely on callAsyncJavaScript's return-value bridging, which can
+            // produce non-String values on some WebKit/iOS versions.
+            _ = try await webView.callAsyncJavaScript(body, arguments: arguments, in: nil, in: .page)
         } catch let error as RemailAutoLoginError {
             throw error
         } catch is CancellationError {
             throw CancellationError()
         } catch {
-            throw RemailAutoLoginError.loginFailed(0, "内置登录脚本执行失败：\(error.localizedDescription)")
+            callError = error
         }
+
+        for _ in 0..<10 {
+            if let value = try? await webView.evaluateJavaScript("window.__remailAutoResult || ''"),
+               let raw = value as? String,
+               !raw.isEmpty,
+               let data = raw.data(using: .utf8),
+               let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+                return object
+            }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+
+        if let callError {
+            throw RemailAutoLoginError.loginFailed(0, "内置登录脚本执行失败：\(callError.localizedDescription)")
+        }
+
+        var diagnostic = ""
+        if let value = try? await webView.evaluateJavaScript(
+            "JSON.stringify({ready: document.readyState, href: String(location.href || ''), hasTurnstile: !!window.turnstile, resultType: typeof window.__remailAutoResult})"
+        ),
+           let text = value as? String {
+            diagnostic = text
+        }
+        throw RemailAutoLoginError.loginFailed(
+            0,
+            "内置登录脚本返回了无法解析的数据" + (diagnostic.isEmpty ? "" : "（\(diagnostic)）")
+        )
     }
 
     private func validateEnvelope(_ envelope: [String: Any]) throws -> [String: Any]? {
@@ -452,8 +478,13 @@ private final class RemailHiddenWebLoginSession {
     // MARK: - Page Scripts
 
     private static let loginScript = #"""
+    window.__remailAutoResult = null;
     const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-    const encode = (value) => JSON.stringify(value);
+    const encode = (value) => {
+      const text = JSON.stringify(value);
+      window.__remailAutoResult = text;
+      return text;
+    };
 
     function stageError(message, stage, status) {
       const error = new Error(message);
@@ -632,6 +663,12 @@ private final class RemailHiddenWebLoginSession {
     """#
 
     private static let twoFactorScript = #"""
+    window.__remailAutoResult = null;
+    const encode = (value) => {
+      const text = JSON.stringify(value);
+      window.__remailAutoResult = text;
+      return text;
+    };
     try {
       const response = await fetch("/v1/login/2fa", {
         method: "POST",
@@ -645,7 +682,7 @@ private final class RemailHiddenWebLoginSession {
       const rawText = await response.text();
       let parsed = null;
       try { parsed = JSON.parse(rawText); } catch (e) {}
-      return JSON.stringify({
+      return encode({
         ok: response.ok,
         stage: "2fa",
         status: response.status,
@@ -653,7 +690,7 @@ private final class RemailHiddenWebLoginSession {
         raw: rawText.slice(0, 800)
       });
     } catch (error) {
-      return JSON.stringify({
+      return encode({
         ok: false,
         stage: "2fa",
         message: String((error && error.message) || error)
